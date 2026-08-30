@@ -7,6 +7,32 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- `migrate_to_zewif` now exports each legacy Sapling spending key as its own
+  account, keyed by the key's extended full viewing key, with provenance
+  `zcashd_sapling_key` and (where the key's metadata records one) its seed
+  derivation. The provenance `zcashd_legacy` still identifies only the
+  synthesized legacy account. A key gets no account when another key already
+  scans with its incoming viewing key: the Sapling receiver key and the
+  internal (change) key of a stored UFVK, both of which zcashd also stores in
+  the Sapling keystore, and the change key of another stored Sapling key.
+  Previously legacy Sapling keys traveled only in the secret store, so a
+  viewing-only importer had no account under which to represent them.
+- `migrate_to_zewif` now exports a stored UFVK that has no `unifiedaccount`
+  record as an account of its own, with provenance `zcashd_orphaned_ufvk` and no
+  key source or purpose. zcashd writes the two records separately, so a
+  wallet can hold such a UFVK. Previously it was exported under no account,
+  and its unified addresses and Orchard notes were attached to the
+  synthesized legacy account, which cannot view them. The wallet's
+  `unifiedfvk` and `unifiedaccount` records are also read now when it has no
+  `unifiedaddrmeta` record; previously they were skipped.
+- `migrate_to_zewif` attaches each Sapling address and received note to the
+  account whose Sapling viewing key views it: a legacy Sapling key's account,
+  or the unified account whose Sapling receiver it is, with the matching key
+  scope. Sapling addresses of view-only keys remain on the synthesized legacy
+  account, now with scope `Foreign`. Previously all Sapling addresses and
+  notes were attached to the synthesized legacy account.
+
 ## [0.1.0-rc.7] - 2026-12-11
 
 ### Changed

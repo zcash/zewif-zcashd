@@ -1,29 +1,43 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::consensus;
+use sapling::zip32::DiversifiableFullViewingKey;
+use zcash_keys::keys::{UnifiedFullViewingKey, zcashd::ZcashdHdDerivation};
+use zcash_protocol::consensus::{self, NetworkConstants};
 
 use zewif::{
     Account, AccountPurpose, AccountViewingKey, DerivationInfo, DerivedKeySource, KeyScope,
-    KeySource, NonHardenedChildIndex,
+    KeySource, NonHardenedChildIndex, sapling::SaplingIncomingViewingKey,
 };
 
 use crate::migrate::MigrateError;
 use crate::{
     ZcashdWallet,
-    migrate::secrets::{legacy_mnemonic_seed, mnemonic_seed_fingerprint},
-    zcashd_wallet::UfvkFingerprint,
+    migrate::secrets::{legacy_mnemonic_seed, mnemonic_seed_fingerprint, sapling_hrps},
+    zcashd_wallet::{UfvkFingerprint, encode_seed_fingerprint},
 };
 
 /// The ZIP-32 account index zcashd reserves for its legacy pool of
 /// pre-mnemonic / imported keys (`m/32'/coin'/0x7FFFFFFF'`).
 pub(crate) const ZCASHD_LEGACY_ACCOUNT: u32 = 0x7FFF_FFFF;
 
+/// The provenance of an account built from a Sapling spending key that zcashd
+/// held outside a unified account. It differs from the synthesized legacy
+/// account's `zcashd_legacy`, which identifies that one account.
+const ZCASHD_SAPLING_KEY_PROVENANCE: &str = "zcashd_sapling_key";
+
+/// The provenance of an account built from a stored UFVK that no
+/// `unifiedaccount` record claims. Unlike a `zcashd_mnemonic` account, it
+/// records no derivation.
+const ZCASHD_ORPHANED_UFVK_PROVENANCE: &str = "zcashd_orphaned_ufvk";
+
 /// The accounts synthesized from a zcashd wallet, together with the routing
 /// metadata needed to attach addresses and received outputs to them.
 pub(crate) struct WalletAccounts {
     /// The accounts, in stable order: one per unified account (ascending
-    /// ZIP-32 account index), followed by the synthesized legacy account.
+    /// ZIP-32 account index), then one per stored UFVK that no unified
+    /// account claims (ascending by UFVK fingerprint), then one per legacy
+    /// Sapling spending key (ascending by viewing-key encoding), followed by
+    /// the synthesized legacy account.
     pub accounts: Vec<Account>,
     /// Maps each unified account's zcashd UFVK fingerprint to its index in
     /// [`Self::accounts`], used to route unified addresses.
@@ -32,21 +46,33 @@ pub(crate) struct WalletAccounts {
     /// the parsed UFVK, used to route Orchard received outputs by matching
     /// incoming viewing keys.
     pub unified: Vec<(usize, UnifiedFullViewingKey)>,
-    /// Index of the synthesized legacy account (transparent, legacy Sapling,
-    /// and Sprout material).
+    /// Maps each Sapling incoming viewing key that an account carries to
+    /// that account's index in [`Self::accounts`] and the key's scope, used
+    /// to route Sapling addresses and received notes. It covers the external
+    /// and internal IVKs of each legacy Sapling account's key and of each
+    /// unified account's Sapling component. The IVK is the join
+    /// key because zcashd indexes both record kinds by IVK (`sapzaddr`
+    /// records and `SaplingNoteData`); it is migration-internal routing
+    /// metadata only. The viewing capability each account exports is the
+    /// full viewing key it carries.
+    pub sapling_routes: HashMap<SaplingIncomingViewingKey, (usize, KeyScope)>,
+    /// Index of the synthesized legacy account (transparent and Sprout
+    /// material, and any Sapling material not attributable to a spending
+    /// key).
     pub legacy_index: usize,
 }
 
 /// Build the accounts for a zcashd wallet.
 ///
-/// Each zcashd unified account becomes a [`AccountViewingKey::Ufvk`] account.
-/// Everything else — legacy transparent keys (derived, imported, watch-only),
-/// legacy Sapling addresses allocated via `z_getnewaddress`, and Sprout keys —
+/// Each zcashd unified account becomes a [`AccountViewingKey::Ufvk`] account,
+/// and each legacy Sapling spending key becomes a
+/// [`AccountViewingKey::SaplingExtFvk`] account, mirroring zcashd's treatment
+/// of each `z_getnewaddress` key as its own pool of funds. Everything else —
+/// legacy transparent keys (derived, imported, watch-only) and Sprout keys —
 /// is collected into a single synthesized legacy account keyed by
 /// [`AccountViewingKey::TransparentAddressSet`], mirroring zcashd's own
-/// account-0x7FFFFFFF legacy pool. Sapling and Sprout addresses within it
-/// carry their own protocol addresses; their spending keys live in the secret
-/// store.
+/// account-0x7FFFFFFF legacy pool. Sprout addresses within it carry their own
+/// protocol addresses; all spending keys live in the secret store.
 pub(crate) fn build_accounts(
     wallet: &ZcashdWallet,
     params: &impl consensus::Parameters,
@@ -54,6 +80,7 @@ pub(crate) fn build_accounts(
     let mut accounts = Vec::new();
     let mut ufvk_index = HashMap::new();
     let mut unified = Vec::new();
+    let mut sapling_routes = HashMap::new();
 
     let unified_accounts = wallet.unified_accounts();
 
@@ -92,6 +119,105 @@ pub(crate) fn build_accounts(
         let idx = accounts.len();
         ufvk_index.insert(*ufvk_fp, idx);
         unified.push((idx, ufvk.clone()));
+        if let Some(dfvk) = ufvk.sapling() {
+            insert_sapling_routes(&mut sapling_routes, idx, dfvk);
+        }
+        accounts.push(account);
+    }
+
+    // A stored UFVK that no `unifiedaccount` record claims. zcashd writes the
+    // two records separately, so a wallet can hold such an orphan. It is
+    // exported as an account so that its viewing capability is not lost; its
+    // derivation is what the missing record would have supplied, so it has
+    // no key source, and its purpose is left for the importer to infer.
+    for (ufvk_fp, ufvk) in orphaned(
+        &unified_accounts.full_viewing_keys,
+        &unified_accounts.account_metadata,
+    ) {
+        let encoding = ufvk
+            .encode(params)
+            .map_err(|source| MigrateError::UfvkEncoding {
+                fingerprint: ufvk_fp.to_hex(),
+                source,
+            })?;
+        let mut account =
+            Account::new(AccountViewingKey::Ufvk(zewif::UnifiedFullViewingKey::new(
+                encoding,
+            )));
+        account.set_name(format!("Unified key {}", ufvk_fp.to_hex()));
+        account.set_provenance(ZCASHD_ORPHANED_UFVK_PROVENANCE);
+
+        let idx = accounts.len();
+        ufvk_index.insert(*ufvk_fp, idx);
+        unified.push((idx, ufvk.clone()));
+        if let Some(dfvk) = ufvk.sapling() {
+            insert_sapling_routes(&mut sapling_routes, idx, dfvk);
+        }
+        accounts.push(account);
+    }
+
+    // Legacy Sapling spending keys: one account per key, mirroring zcashd's
+    // treatment of each `z_getnewaddress` key as a separate pool of funds.
+    // Each account carries the key's extended full viewing key, so a
+    // viewing-only import can represent it; the spending half lives in the
+    // secret store.
+    //
+    // Keys under whose incoming viewing key an account already scans are
+    // skipped: zcashd stores each unified account's Sapling receiver key and
+    // that key's internal (change) key in the Sapling keystore alongside
+    // standalone keys, and its metadata does not reliably record the
+    // derivation, so such keys are identified by their material rather than
+    // by metadata. An account for one would view funds that already belong to
+    // the covering account. The comparison covers every stored UFVK, each of
+    // which has an account above.
+    let sapling_dfvks: Vec<DiversifiableFullViewingKey> = wallet
+        .sapling_keys()
+        .keypairs()
+        .map(|key| sapling_key_dfvk(key.extsk()))
+        .collect();
+    let covered_ivks = covered_sapling_ivks(
+        unified_accounts
+            .full_viewing_keys
+            .values()
+            .filter_map(|ufvk| ufvk.sapling()),
+        &sapling_dfvks,
+    );
+    let (_, extfvk_hrp) = sapling_hrps(wallet.network());
+    let network_type = params.network_type();
+    let mut legacy_sapling: Vec<(String, KeySource, DiversifiableFullViewingKey)> = wallet
+        .sapling_keys()
+        .keypairs()
+        .filter_map(|key| {
+            #[allow(deprecated)]
+            let efvk = key.extsk().to_extended_full_viewing_key();
+            let dfvk = efvk.to_diversifiable_full_viewing_key();
+            if covered_ivks.contains(&sapling_ivk(&dfvk, zip32::Scope::External)) {
+                return None;
+            }
+            let source = sapling_key_source(
+                key.metadata().seed_fp(),
+                key.metadata().hd_keypath().map(|s| s.as_str()),
+                &network_type,
+            );
+            let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, &efvk);
+            Some((encoding, source, dfvk))
+        })
+        .collect();
+    // Deterministic order (the source key map has no stable iteration order),
+    // matching the secret store's viewing-key-sorted Sapling entries.
+    legacy_sapling.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+    for (i, (encoding, source, dfvk)) in legacy_sapling.into_iter().enumerate() {
+        let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
+            zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
+        ));
+        account.set_name(format!("zcashd legacy sapling {i}"));
+        account.set_key_source(source);
+        account.set_provenance(ZCASHD_SAPLING_KEY_PROVENANCE);
+        // zcashd holds the extended spending key for every `sapzkey` record.
+        account.set_purpose(AccountPurpose::Spending);
+
+        let idx = accounts.len();
+        insert_sapling_routes(&mut sapling_routes, idx, &dfvk);
         accounts.push(account);
     }
 
@@ -134,8 +260,123 @@ pub(crate) fn build_accounts(
         accounts,
         ufvk_index,
         unified,
+        sapling_routes,
         legacy_index,
     })
+}
+
+/// Record the external and internal incoming viewing keys of a Sapling
+/// viewing key as routes to the account at `account_index`. An existing
+/// route for an IVK is kept, so the first account to claim a key owns it.
+fn insert_sapling_routes(
+    routes: &mut HashMap<SaplingIncomingViewingKey, (usize, KeyScope)>,
+    account_index: usize,
+    dfvk: &DiversifiableFullViewingKey,
+) {
+    for (scope, key_scope) in [
+        (zip32::Scope::External, KeyScope::External),
+        (zip32::Scope::Internal, KeyScope::Internal),
+    ] {
+        routes
+            .entry(sapling_ivk(dfvk, scope))
+            .or_insert((account_index, key_scope));
+    }
+}
+
+/// The incoming viewing key of a Sapling viewing key at `scope`.
+fn sapling_ivk(
+    dfvk: &DiversifiableFullViewingKey,
+    scope: zip32::Scope,
+) -> SaplingIncomingViewingKey {
+    SaplingIncomingViewingKey::new(dfvk.to_ivk(scope).to_repr())
+}
+
+/// The viewing key of a Sapling extended spending key.
+fn sapling_key_dfvk(extsk: &sapling::zip32::ExtendedSpendingKey) -> DiversifiableFullViewingKey {
+    #[allow(deprecated)]
+    extsk
+        .to_extended_full_viewing_key()
+        .to_diversifiable_full_viewing_key()
+}
+
+/// The Sapling incoming viewing keys that some other key already scans with:
+/// the external and internal IVKs of each account key, and the internal IVK
+/// of each stored key.
+///
+/// A stored Sapling spending key whose external IVK is in this set gets no
+/// account of its own. That covers a unified account's receiver key and its
+/// change key, and the change key of another stored key, which
+/// `z_exportwallet` writes next to its parent and `z_importwallet` stores as
+/// a spending key in its own right.
+///
+/// A stored key's internal IVK is in the set whether or not that key gets an
+/// account, so the change key of a change key would be skipped with no
+/// account that views it. zcashd itself stores an internal key only for a
+/// unified account's Sapling key, never for an internal key, so such a chain
+/// arises only from keys imported by hand.
+fn covered_sapling_ivks<'a>(
+    account_keys: impl IntoIterator<Item = &'a DiversifiableFullViewingKey>,
+    stored_keys: impl IntoIterator<Item = &'a DiversifiableFullViewingKey>,
+) -> HashSet<SaplingIncomingViewingKey> {
+    let account_ivks = account_keys.into_iter().flat_map(|dfvk| {
+        [zip32::Scope::External, zip32::Scope::Internal].map(|scope| sapling_ivk(dfvk, scope))
+    });
+    let change_ivks = stored_keys
+        .into_iter()
+        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::Internal));
+    account_ivks.chain(change_ivks).collect()
+}
+
+/// The entries of `keys` that have no entry in `claims`, in ascending
+/// fingerprint order.
+fn orphaned<'a, K, M>(
+    keys: &'a HashMap<UfvkFingerprint, K>,
+    claims: &HashMap<UfvkFingerprint, M>,
+) -> Vec<(&'a UfvkFingerprint, &'a K)> {
+    let mut orphans: Vec<_> = keys
+        .iter()
+        .filter(|(fingerprint, _)| !claims.contains_key(fingerprint))
+        .collect();
+    orphans.sort_by_key(|(fingerprint, _)| fingerprint.to_hex());
+    orphans
+}
+
+/// The key source of a legacy Sapling spending key, from its zcashd key
+/// metadata.
+///
+/// A key whose metadata records both a seed fingerprint and a parseable HD
+/// keypath is seed-derived: a standard ZIP-32 path (`m/32'/coin'/account'`)
+/// yields that account index, and zcashd's post-v4.7.0 legacy path
+/// (`m/32'/coin'/0x7FFFFFFF'/i'`) yields the legacy account index with the
+/// path's address index. Anything else (an imported key, or metadata this
+/// crate cannot interpret) is `Imported`; the spending key itself travels in
+/// the secret store either way.
+fn sapling_key_source<C: NetworkConstants>(
+    seed_fp: Option<&[u8; 32]>,
+    hd_keypath: Option<&str>,
+    network: &C,
+) -> KeySource {
+    let derived = seed_fp.zip(hd_keypath).and_then(|(fp, path)| {
+        match ZcashdHdDerivation::parse_hd_path(network, path) {
+            Ok(ZcashdHdDerivation::Zip32 { account_id }) => Some(DerivedKeySource::new(
+                encode_seed_fingerprint(fp),
+                u32::from(account_id),
+                None,
+            )),
+            Ok(ZcashdHdDerivation::Post470LegacySapling { address_index }) => {
+                Some(DerivedKeySource::new(
+                    encode_seed_fingerprint(fp),
+                    ZCASHD_LEGACY_ACCOUNT,
+                    Some(u32::from(address_index)),
+                ))
+            }
+            Err(_) => None,
+        }
+    });
+    match derived {
+        Some(source) => KeySource::Derived(source),
+        None => KeySource::Imported,
+    }
 }
 
 /// The key scope implied by a BIP-44/ZIP-32 change component
@@ -198,5 +439,153 @@ mod tests {
         assert_eq!(scope_for_change(0), KeyScope::External);
         assert_eq!(scope_for_change(1), KeyScope::Internal);
         assert_eq!(scope_for_change(2), KeyScope::Ephemeral);
+    }
+
+    /// Testnet/regtest coin type is 1.
+    const TEST_NET: consensus::NetworkType = consensus::NetworkType::Test;
+    const FP: [u8; 32] = [0xAB; 32];
+
+    /// The Sapling extended spending key of the unified spending key that
+    /// `seed` derives at account 0.
+    fn sapling_extsk(seed: [u8; 32]) -> sapling::zip32::ExtendedSpendingKey {
+        zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &zcash_protocol::consensus::MAIN_NETWORK,
+            &seed,
+            zip32::AccountId::ZERO,
+        )
+        .expect("the seed derives a unified spending key")
+        .sapling()
+        .expect("a seed-derived unified spending key has a Sapling component")
+        .clone()
+    }
+
+    /// Whether each of `stored` gets no account of its own.
+    fn skipped(
+        account_keys: &[DiversifiableFullViewingKey],
+        stored: &[DiversifiableFullViewingKey],
+    ) -> Vec<bool> {
+        let covered = covered_sapling_ivks(account_keys, stored);
+        stored
+            .iter()
+            .map(|dfvk| covered.contains(&sapling_ivk(dfvk, zip32::Scope::External)))
+            .collect()
+    }
+
+    /// zcashd stores a unified account's Sapling receiver key and that key's
+    /// change key as ordinary Sapling spending keys. Neither gets an account,
+    /// nor does the change key of a standalone key; the standalone key does.
+    #[test]
+    fn keys_an_account_already_scans_with_are_covered() {
+        let unified = sapling_extsk([0xCD; 32]);
+        let unified_change = unified.derive_internal().expect("derives");
+        let standalone = sapling_extsk([0xEF; 32]);
+        let standalone_change = standalone.derive_internal().expect("derives");
+
+        let account_keys = [sapling_key_dfvk(&unified)];
+        let stored = [&unified, &unified_change, &standalone, &standalone_change]
+            .map(sapling_key_dfvk);
+
+        assert_eq!(
+            skipped(&account_keys, &stored),
+            [true, true, false, true]
+        );
+    }
+
+    /// Only the UFVKs without a `unifiedaccount` record are orphans, and they
+    /// come out in fingerprint order whatever the map's iteration order.
+    #[test]
+    fn orphaned_selects_unclaimed_keys_in_fingerprint_order() {
+        let fp = |byte| UfvkFingerprint::new([byte; 32]);
+        let keys = HashMap::from([(fp(3), "c"), (fp(1), "a"), (fp(2), "b")]);
+        let claims = HashMap::from([(fp(2), ())]);
+
+        assert_eq!(
+            orphaned(&keys, &claims),
+            [(&fp(1), &"a"), (&fp(3), &"c")]
+        );
+    }
+
+    /// A key stored on its own is not covered by its own viewing key.
+    #[test]
+    fn a_lone_standalone_key_is_not_covered() {
+        let stored = [sapling_key_dfvk(&sapling_extsk([0xEF; 32]))];
+        assert_eq!(skipped(&[], &stored), [false]);
+    }
+
+    /// A unified account's Sapling notes and change addresses are found by
+    /// both its external and internal IVKs; the first account to claim an
+    /// IVK keeps it.
+    #[test]
+    fn sapling_routes_cover_both_scopes_and_keep_first_claim() {
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &zcash_protocol::consensus::MAIN_NETWORK,
+            &[0xCD; 32],
+            zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let dfvk = ufvk.sapling().expect("UA carries a Sapling component");
+        let ivk = |scope| sapling_ivk(dfvk, scope);
+
+        let mut routes = HashMap::new();
+        insert_sapling_routes(&mut routes, 2, dfvk);
+        insert_sapling_routes(&mut routes, 5, dfvk);
+
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes.get(&ivk(zip32::Scope::External)),
+            Some(&(2, KeyScope::External))
+        );
+        assert_eq!(
+            routes.get(&ivk(zip32::Scope::Internal)),
+            Some(&(2, KeyScope::Internal))
+        );
+    }
+
+    #[test]
+    fn sapling_key_source_maps_zip32_path() {
+        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/3'"), &TEST_NET);
+        let KeySource::Derived(derived) = source else {
+            panic!("expected a derived key source, got {source:?}");
+        };
+        assert_eq!(derived.seed_fingerprint(), &encode_seed_fingerprint(&FP));
+        assert_eq!(derived.account_index(), 3);
+        assert_eq!(derived.legacy_address_index(), None);
+    }
+
+    #[test]
+    fn sapling_key_source_maps_post470_legacy_path() {
+        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/2147483647'/5'"), &TEST_NET);
+        let KeySource::Derived(derived) = source else {
+            panic!("expected a derived key source, got {source:?}");
+        };
+        assert_eq!(derived.account_index(), ZCASHD_LEGACY_ACCOUNT);
+        assert_eq!(derived.legacy_address_index(), Some(5));
+    }
+
+    #[test]
+    fn sapling_key_source_without_metadata_is_imported() {
+        assert!(matches!(
+            sapling_key_source(None, Some("m/32'/1'/3'"), &TEST_NET),
+            KeySource::Imported
+        ));
+        assert!(matches!(
+            sapling_key_source(Some(&FP), None, &TEST_NET),
+            KeySource::Imported
+        ));
+    }
+
+    #[test]
+    fn sapling_key_source_with_unparseable_path_is_imported() {
+        // A BIP-44 transparent path is not a Sapling ZIP-32 path.
+        assert!(matches!(
+            sapling_key_source(Some(&FP), Some("m/44'/1'/0'/0/5"), &TEST_NET),
+            KeySource::Imported
+        ));
+        // A coin type for the wrong network is rejected by the parser.
+        assert!(matches!(
+            sapling_key_source(Some(&FP), Some("m/32'/133'/3'"), &TEST_NET),
+            KeySource::Imported
+        ));
     }
 }

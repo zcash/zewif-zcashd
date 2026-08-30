@@ -734,10 +734,11 @@ impl<'a> ZcashdParser<'a> {
     }
 
     fn parse_unified_accounts(&self) -> Result<UnifiedAccounts, Error> {
-        if !self.dump.has_keys_for_keyname("unifiedaddrmeta") {
-            return Ok(UnifiedAccounts::none());
-        }
-        let address_metadata_records = self.dump.records_for_keyname("unifiedaddrmeta")?;
+        // zcashd writes the three record families separately, so each is
+        // read whether or not the others are present.
+        let address_metadata_records = self
+            .dump
+            .records_for_keyname_or_empty("unifiedaddrmeta")?;
         let mut address_metadata = vec![];
         for (key, value) in address_metadata_records {
             let metadata = parse!(
@@ -1269,6 +1270,8 @@ mod tests {
     use std::collections::HashMap;
 
     use ::sapling::zip32::ExtendedSpendingKey;
+    use zcash_keys::keys::UnifiedSpendingKey;
+    use zcash_protocol::consensus::TestNetwork;
     use zewif::{Data, Network, sapling::SaplingIncomingViewingKey};
 
     use super::*;
@@ -1354,6 +1357,47 @@ mod tests {
     fn v5() -> ClientVersion {
         ClientVersion::from_integer(5_000_050)
     }
+
+    /// A `unifiedfvk` record is read when the wallet has neither a
+    /// `unifiedaccount` nor a `unifiedaddrmeta` record, which is what zcashd
+    /// leaves behind when it is interrupted while creating its first account.
+    #[test]
+    fn unifiedfvk_is_parsed_without_its_metadata_records() {
+        let ufvk = UnifiedSpendingKey::from_seed(
+            &TestNetwork,
+            &[0u8; 32],
+            ::zip32::AccountId::ZERO,
+        )
+        .expect("the test seed derives a spending key")
+        .to_unified_full_viewing_key();
+        let encoding = ufvk.encode(&TestNetwork).expect("the UFVK encodes");
+        let fingerprint = [0x11u8; 32];
+        // A string longer than 252 bytes has a three-byte length prefix.
+        let length = u16::try_from(encoding.len()).expect("a UFVK encoding fits in 16 bits");
+        let mut value = vec![COMPACT_SIZE_U16_MARKER];
+        value.extend_from_slice(&length.to_le_bytes());
+        value.extend_from_slice(encoding.as_bytes());
+        let dump = dump_with_records(vec![(
+            make_bdb_key("unifiedfvk", &fingerprint),
+            Data::from_slice(&value),
+        )]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        let accounts = parser.parse_unified_accounts().expect("parses");
+        assert_eq!(
+            accounts
+                .full_viewing_keys
+                .iter()
+                .map(|(fp, key)| (fp.to_hex(), key.encode(&TestNetwork).expect("encodes")))
+                .collect::<Vec<_>>(),
+            [(hex::encode(fingerprint), encoding)]
+        );
+        assert!(accounts.account_metadata.is_empty());
+        assert!(accounts.address_metadata.is_empty());
+    }
+
+    /// The first byte of a CompactSize that holds a 16-bit length.
+    const COMPACT_SIZE_U16_MARKER: u8 = 0xFD;
 
     /// Verifies `parse_cscripts` plumbs BDB records all the way through to a
     /// `HashMap<ScriptId, Script>` keyed by the 20-byte script hash carried in
