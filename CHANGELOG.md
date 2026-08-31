@@ -22,6 +22,7 @@ and this library adheres to Rust's notion of
   `ZcashdWallet::mnemonic_seed` fails.
 - `MigrateError` variants `LegacyAccountDerivation` and
   `LegacyAccountUfvkEncoding`.
+- `Error::LegacySeedFingerprintMismatch`.
 
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own
@@ -83,6 +84,18 @@ and this library adheres to Rust's notion of
   holds them, not only for watch-only imports. The public key is the
   transparent key's viewing half; a viewing-only import (which strips the
   secret store) needs it to register the address for watching.
+
+### Fixed
+- The legacy HD seed of an unencrypted wallet is now parsed. The `hdseed`
+  record is keyed by the seed's fingerprint, but it was looked up as a
+  keyname-only singleton, which never matches; every unencrypted wallet
+  therefore reported its legacy HD seed as absent, and exports omitted the
+  seed from the secret store. Encrypted wallets (`chdseed`) were unaffected.
+  A legacy HD seed record, plaintext or encrypted, that is not keyed by the
+  fingerprint of its seed is rejected with
+  `Error::LegacySeedFingerprintMismatch`, as zcashd rejects it. A wallet
+  that holds both an `hdseed` and a `chdseed` record is rejected with
+  `Error::InconsistentKeyEncryption`.
 
 ## [0.1.0-rc.7] - 2026-12-11
 

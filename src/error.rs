@@ -64,6 +64,11 @@ pub enum Error {
     #[error("legacy HD seed must be exactly 32 bytes")]
     InvalidLegacySeedLength,
 
+    /// A legacy HD seed record is stored under a key that is not the ZIP 32
+    /// fingerprint of its seed. zcashd rejects such a record as corrupt.
+    #[error("{keyname} record is corrupt: it is not keyed by its seed's fingerprint")]
+    LegacySeedFingerprintMismatch { keyname: &'static str },
+
     /// A record kind that every wallet written by this client version carries
     /// is absent from the dump. The wallet's own `version` record proves the
     /// records existed, so their absence means the file was stripped or

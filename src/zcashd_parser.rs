@@ -795,7 +795,16 @@ impl<'a> ZcashdParser<'a> {
     }
 
     fn parse_hdseed(&self, master_key: Option<&[u8; 32]>) -> Result<Option<LegacySeed>, Error> {
-        if self.dump.has_value_for_keyname("hdseed") {
+        // The `hdseed` record is keyed by the seed's fingerprint, so it must
+        // be discovered through the keyname index; a keyname-only value
+        // lookup (`has_value_for_keyname`) never matches it.
+        //
+        // Plaintext and encrypted seeds are mutually exclusive (see
+        // `parse_keys`); refuse a wallet that has both.
+        if self.dump.has_keys_for_keyname("hdseed") && self.dump.has_keys_for_keyname("chdseed") {
+            return Err(Error::InconsistentKeyEncryption { keyname: "hdseed" });
+        }
+        if self.dump.has_keys_for_keyname("hdseed") {
             let (key, value) = self
                 .dump
                 .record_for_keyname("hdseed")?;
@@ -805,9 +814,7 @@ impl<'a> ZcashdParser<'a> {
             let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
             let seed_data = parse!(buf = &value, Data, "legacy seed data")?;
             self.mark_key_parsed(&key);
-            let seed = LegacySeed::from_vec(seed_data.into())
-                .map_err(|_| Error::InvalidLegacySeedLength)?;
-            Ok(Some(seed))
+            checked_legacy_seed(seed_data.into(), key.data.as_slice(), "hdseed").map(Some)
         } else if self.dump.has_keys_for_keyname("chdseed") {
             // An encrypted wallet stores its legacy HD seed as a `chdseed`
             // record; the AES IV is the seed's ZIP-32 fingerprint (the record
@@ -823,9 +830,7 @@ impl<'a> ZcashdParser<'a> {
             let ciphertext = parse!(buf = &value, Data, "chdseed ciphertext")?;
             let seed_bytes = decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
             self.mark_key_parsed(&key);
-            let seed = LegacySeed::from_vec(seed_bytes.to_vec())
-                .map_err(|_| Error::InvalidLegacySeedLength)?;
-            Ok(Some(seed))
+            checked_legacy_seed(seed_bytes.to_vec(), key.data.as_slice(), "chdseed").map(Some)
         } else {
             Ok(None)
         }
@@ -1279,6 +1284,25 @@ fn check_mnemonic_fingerprint(
     Ok(())
 }
 
+/// The legacy HD seed of a record keyed by `fingerprint`.
+///
+/// zcashd rejects a seed record whose key is not the ZIP 32 fingerprint of
+/// its seed, and so does this function, with
+/// [`Error::LegacySeedFingerprintMismatch`].
+fn checked_legacy_seed(
+    seed_bytes: Vec<u8>,
+    fingerprint: &[u8],
+    keyname: &'static str,
+) -> Result<LegacySeed, Error> {
+    let seed = LegacySeed::from_vec(seed_bytes).map_err(|_| Error::InvalidLegacySeedLength)?;
+    let derived = ::zip32::fingerprint::SeedFingerprint::from_seed(seed.as_slice())
+        .ok_or(Error::InvalidLegacySeedLength)?;
+    if derived.to_bytes().as_slice() != fingerprint {
+        return Err(Error::LegacySeedFingerprintMismatch { keyname });
+    }
+    Ok(seed)
+}
+
 fn derived_pubkey_matches(scalar: &[u8; 32], pubkey: &PubKey) -> bool {
     let Ok(secret_key) = secp256k1::SecretKey::from_secret_bytes(*scalar) else {
         return false;
@@ -1372,6 +1396,80 @@ mod tests {
             data_records: records.into_iter().collect(),
         };
         ZcashdDump::from_bdb_dump(&bdb, true).expect("from_bdb_dump")
+    }
+
+    /// Regression: the `hdseed` record is keyed by the seed's fingerprint,
+    /// not by the bare keyname. It was previously looked up as a
+    /// keyname-only singleton, which never matches, silently dropping the
+    /// legacy HD seed of every unencrypted pre-v4.7.0 wallet.
+    #[test]
+    fn fingerprint_keyed_hdseed_is_parsed() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a 32-byte seed has a fingerprint")
+            .to_bytes();
+        // The record value is the seed as a length-prefixed byte vector.
+        let mut value = Vec::with_capacity(33);
+        value.push(32);
+        value.extend_from_slice(&seed);
+        let dump = dump_with_records(vec![(
+            make_bdb_key("hdseed", &fingerprint),
+            Data::from_slice(&value),
+        )]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        let parsed = parser
+            .parse_hdseed(None)
+            .expect("parses")
+            .expect("the legacy HD seed is present");
+        assert_eq!(parsed.as_slice(), &seed);
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "the hdseed record is accounted as parsed"
+        );
+    }
+
+    /// A wallet with both a plaintext and an encrypted legacy HD seed is
+    /// refused, since the two could hold different seeds.
+    #[test]
+    fn hdseed_alongside_chdseed_is_rejected() {
+        let fingerprint = [0xBBu8; 32];
+        let mut value = vec![32];
+        value.extend_from_slice(&[0xA5u8; 32]);
+        let dump = dump_with_records(vec![
+            (
+                make_bdb_key("hdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("chdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+        ]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(matches!(
+            parser.parse_hdseed(None),
+            Err(Error::InconsistentKeyEncryption { keyname: "hdseed" })
+        ));
+    }
+
+    /// zcashd rejects an `hdseed` record whose key is not the fingerprint of
+    /// its seed, so the parser does too.
+    #[test]
+    fn hdseed_keyed_by_another_fingerprint_is_rejected() {
+        let mut value = vec![32];
+        value.extend_from_slice(&[0xA5u8; 32]);
+        let dump = dump_with_records(vec![(
+            make_bdb_key("hdseed", &[0xBBu8; 32]),
+            Data::from_slice(&value),
+        )]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(matches!(
+            parser.parse_hdseed(None),
+            Err(Error::LegacySeedFingerprintMismatch { keyname: "hdseed" })
+        ));
     }
 
     /// A client version predating the zcashd 5.0.0 record requirements.
