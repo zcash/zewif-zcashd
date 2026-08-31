@@ -10,8 +10,15 @@
 mod common;
 
 use common::require_fixture_dump;
+use zcash_keys::keys::{
+    UnifiedFullViewingKey,
+    transparent::{NonHardenedChildIndex, TransparentKeyScope},
+};
 use zcash_protocol::consensus::{self, NetworkType, NetworkUpgrade, Parameters};
-use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, ProtocolAddress};
+use zewif::{
+    AccountPurpose, AccountViewingKey, BlockHeight, ProtocolAddress,
+    transparent::TransparentSpendAuthority,
+};
 use zewif_zcashd::{ZcashdParser, migrate_to_zewif};
 
 const PLAINTEXT_FIXTURE: &str = "plaintext-regtest-wallet.dat";
@@ -135,7 +142,7 @@ fn legacy_sapling_key_becomes_its_own_account() {
     .encode(&params)
     .expect("a UFVK with shielded components has an encoding");
     assert_eq!(legacy_ufvk.encoding(), &expected);
-    zcash_keys::keys::UnifiedFullViewingKey::decode(&params, legacy_ufvk.encoding())
+    UnifiedFullViewingKey::decode(&params, legacy_ufvk.encoding())
         .expect("an importer decodes the UFVK with regtest parameters");
 }
 
@@ -151,5 +158,98 @@ impl Parameters for UnscheduledRegtest {
 
     fn activation_height(&self, _: NetworkUpgrade) -> Option<consensus::BlockHeight> {
         None
+    }
+}
+
+/// Every transparent address whose key the wallet holds carries its public
+/// key — the key's viewing half — so a viewing-only import (which strips the
+/// secret store) can register the address for watching.
+#[test]
+fn transparent_addresses_carry_pubkeys() {
+    let dump = require_fixture_dump!(PLAINTEXT_FIXTURE);
+    let wallet = ZcashdParser::parse_dump(dump, false)
+        .expect("plaintext wallet parses")
+        .0;
+    let zewif = migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).expect("migrates");
+
+    // The ground-truth spendable key from `encrypted_wallet.rs`.
+    const T_PUBKEY_HEX: &str = "03fbcb678f47782926e8a23e01e7aacd52ae10666c97d5df317274aeb4ae5373db";
+
+    let mut spendable_with_pubkey = 0;
+    let mut ground_truth_seen = false;
+    for wallet in zewif.wallets() {
+        for account in wallet.accounts() {
+            for address in account.addresses() {
+                if let ProtocolAddress::Transparent(t) = address.address()
+                    && t.spend_authority().is_some()
+                {
+                    let pubkey = t
+                        .pubkey()
+                        .expect("spendable transparent addresses carry their pubkeys");
+                    spendable_with_pubkey += 1;
+                    if hex::encode(pubkey.as_slice()) == T_PUBKEY_HEX {
+                        ground_truth_seen = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(spendable_with_pubkey > 0, "spendable addresses are present");
+    assert!(
+        ground_truth_seen,
+        "the known key's pubkey rides on its address"
+    );
+}
+
+/// Every transparent address that records a derivation is on an account
+/// whose viewing key reproduces its public key at that derivation.
+#[test]
+fn derived_transparent_addresses_match_their_account_viewing_key() {
+    let dump = require_fixture_dump!(PLAINTEXT_FIXTURE);
+    let wallet = ZcashdParser::parse_dump(dump, false)
+        .expect("plaintext wallet parses")
+        .0;
+    let zewif = migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).expect("migrates");
+
+    let mut derived = Vec::new();
+    for account in zewif.wallets()[0].accounts() {
+        for address in account.addresses() {
+            let ProtocolAddress::Transparent(t) = address.address() else {
+                continue;
+            };
+            let Some(TransparentSpendAuthority::Derived(info)) = t.spend_authority() else {
+                continue;
+            };
+            let AccountViewingKey::Ufvk(ufvk) = account.viewing_key() else {
+                panic!(
+                    "a derived transparent address is on an account without a UFVK: {}",
+                    account.name()
+                );
+            };
+            let expected = UnifiedFullViewingKey::decode(&UnscheduledRegtest, ufvk.encoding())
+                .expect("the account's UFVK decodes")
+                .p2pkh()
+                .expect("the account's UFVK has a transparent component")
+                .derive_address_pubkey(
+                    TransparentKeyScope::custom(u32::from(info.change()))
+                        .expect("a non-hardened change index"),
+                    NonHardenedChildIndex::from_index(u32::from(info.address_index()))
+                        .expect("a non-hardened address index"),
+                )
+                .expect("the address key derives")
+                .serialize();
+            derived.push((
+                t.pubkey().map(|pubkey| pubkey.as_slice().to_vec()),
+                Some(expected.to_vec()),
+            ));
+        }
+    }
+
+    assert!(
+        !derived.is_empty(),
+        "the fixture has seed-derived transparent keys"
+    );
+    for (recorded, expected) in derived {
+        assert_eq!(recorded, expected);
     }
 }
