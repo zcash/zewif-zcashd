@@ -7,6 +7,22 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `ZcashdWallet::mnemonic_seed`, which returns the wallet's recorded mnemonic
+  together with the seed and ZIP 32 seed fingerprint derived from its phrase,
+  as a `zcashd_wallet::MnemonicSeed`. It returns
+  `zcashd_wallet::MnemonicSeedError` when the phrase does not parse in its
+  recorded language, or when the wallet's mnemonic HD chain record stores a
+  different fingerprint.
+- `Error::MnemonicFingerprintMismatch`, which parsing returns when a
+  `mnemonicphrase` or `cmnemonicphrase` record is not keyed by the
+  fingerprint of the seed its phrase derives. zcashd rejects such a record
+  as corrupt.
+- `MigrateError::MnemonicSeed`, which `migrate_to_zewif` returns when
+  `ZcashdWallet::mnemonic_seed` fails.
+- `MigrateError` variants `LegacyAccountDerivation` and
+  `LegacyAccountUfvkEncoding`.
+
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own
   account, keyed by the key's extended full viewing key, with provenance
@@ -32,6 +48,37 @@ and this library adheres to Rust's notion of
   scope. Sapling addresses of view-only keys remain on the synthesized legacy
   account, now with scope `Foreign`. Previously all Sapling addresses and
   notes were attached to the synthesized legacy account.
+- The synthesized legacy account now carries the unified full viewing key
+  derived from the post-v4.7.0 mnemonic seed at ZIP 32 account `0x7FFFFFFF`
+  (the identifier zcashd reserves for legacy transparent addresses derived
+  from system randomness), where the mnemonic — or, for a pre-mnemonic
+  wallet, the mnemonic zcashd's upgrade would derive from its legacy HD
+  seed — is recoverable. The account therefore imports from that location
+  like any other seed-derived account, including into viewing-only wallets.
+  A wallet with no seed material at all still exports it as a bare
+  transparent address set.
+- A regtest wallet's unified full viewing keys and unified addresses are now
+  encoded with regtest HRPs whether or not the caller supplies
+  `RegtestActivations`, because the exported document declares the regtest
+  network. Previously they were encoded as for the test network when no
+  activation schedule was supplied, and an importer decoding them with
+  regtest parameters rejected them.
+- A transparent address whose key zcashd derived from the mnemonic seed is
+  now attached to the account that derives it: a unified account for the
+  transparent receiver of one of its unified addresses, or the synthesized
+  legacy account for a legacy address. The derivation recorded on the
+  address is therefore relative to its account's viewing key, and it is
+  recorded only when that viewing key derives the address's public key
+  there. Any other key is attached to the legacy account as an imported
+  key. Previously every transparent address was attached to the legacy
+  account, including a unified account's receivers, whose recorded
+  derivation the legacy account's viewing key does not reproduce.
+- The exported mnemonic seed's fingerprint is now derived from the wallet's
+  recorded mnemonic phrase, which is validated against the wordlist of its
+  recorded language. `migrate_to_zewif` fails when the phrase does not parse,
+  when its language has no BIP-39 wordlist, or when the wallet's mnemonic HD
+  chain record stores a different fingerprint. Previously the fingerprint was
+  read from the mnemonic HD chain record without a check.
 
 ## [0.1.0-rc.7] - 2026-12-11
 

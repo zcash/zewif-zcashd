@@ -16,7 +16,7 @@ use crate::{
     ZcashdWallet,
     migrate::{
         WalletAccounts,
-        accounts::{derivation_info_from_keypath, scope_for_change},
+        accounts::{scope_for_change, transparent_key_route},
         primitives::address_network_from_zewif,
     },
     zcashd_wallet::{
@@ -53,6 +53,8 @@ struct TransparentInfo {
     scope: Option<KeyScope>,
     redeem_script: Option<Script>,
     pubkey: Option<zewif::transparent::TransparentPubKey>,
+    /// The account that derives the address's key, when one does.
+    account: Option<usize>,
 }
 
 fn attach_transparent_addresses(
@@ -63,9 +65,10 @@ fn attach_transparent_addresses(
     let mut entries: HashMap<String, TransparentInfo> = HashMap::new();
 
     // The key database: every keypair (including reserved keypool keys, whose
-    // public keys live here) yields a P2PKH address. HD-derived keys carry
-    // their derivation; independently generated / imported keys are marked
-    // `Imported` with the private key held in the secret store.
+    // public keys live here) yields a P2PKH address. A key that an account
+    // derives is attached to that account with its derivation; any other
+    // key is attached to the legacy account and marked `Imported`, with the
+    // private key held in the secret store.
     for keypair in wallet.keys().keypairs() {
         // Validate that the stored bytes are a well-formed secp256k1 point;
         // the address is derived from the serialization as stored, matching
@@ -73,10 +76,11 @@ fn attach_transparent_addresses(
         PublicKey::from_slice(keypair.pubkey().as_slice())
             .map_err(MigrateError::InvalidPublicKey)?;
         let addr_str = KeyId::from_pubkey(keypair.pubkey()).to_string(network);
-        let (authority, scope) = transparent_spend_info(keypair);
+        let (authority, scope, account) = transparent_spend_info(keypair, accounts);
         let entry = entries.entry(addr_str).or_default();
         entry.spend_authority.get_or_insert(authority);
         entry.scope.get_or_insert(scope);
+        entry.account.get_or_insert(account);
     }
 
     // Watch-only imports (`importaddress` / `importpubkey`). P2PK entries carry
@@ -142,7 +146,6 @@ fn attach_transparent_addresses(
     let mut sorted: Vec<(String, TransparentInfo)> = entries.into_iter().collect();
     sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    let legacy = &mut accounts.accounts[accounts.legacy_index];
     for (addr_str, info) in sorted {
         let mut t_addr = zewif::transparent::Address::new(addr_str);
         if let Some(authority) = info.spend_authority {
@@ -160,23 +163,40 @@ fn attach_transparent_addresses(
         }
         let mut address = Address::new(ProtocolAddress::Transparent(t_addr));
         address.set_scope(info.scope.unwrap_or(KeyScope::External));
-        legacy.add_address(address);
+        let account = info.account.unwrap_or(accounts.legacy_index);
+        accounts.accounts[account].add_address(address);
     }
 
     Ok(())
 }
 
-/// The spend authority and key scope for a transparent keypair: HD-derived
-/// keys carry their derivation (change component determines the scope);
-/// independently generated keys are `Imported` and treated as foreign.
-fn transparent_spend_info(keypair: &KeyPair) -> (TransparentSpendAuthority, KeyScope) {
-    if let Some(hd_path) = keypair.metadata().hd_keypath()
-        && let Some(info) = derivation_info_from_keypath(hd_path)
-    {
-        let scope = scope_for_change(u32::from(info.change()));
-        return (TransparentSpendAuthority::Derived(info), scope);
+/// The spend authority, key scope and account for a transparent keypair. A
+/// key that an exported account derives carries its derivation under that
+/// account (the change component determines the scope); the derivation is
+/// checked against the account's viewing key. Any other key is `Imported`,
+/// foreign, and held by the legacy account.
+fn transparent_spend_info(
+    keypair: &KeyPair,
+    accounts: &WalletAccounts,
+) -> (TransparentSpendAuthority, KeyScope, usize) {
+    let metadata = keypair.metadata();
+    match transparent_key_route(
+        keypair.pubkey().as_slice(),
+        metadata.seed_fp(),
+        metadata.hd_keypath().map(|path| path.as_str()),
+        &accounts.transparent_routes,
+    ) {
+        Some((account, info)) => (
+            TransparentSpendAuthority::Derived(info),
+            scope_for_change(u32::from(info.change())),
+            account,
+        ),
+        None => (
+            TransparentSpendAuthority::Imported,
+            KeyScope::Foreign,
+            accounts.legacy_index,
+        ),
     }
-    (TransparentSpendAuthority::Imported, KeyScope::Foreign)
 }
 
 fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {

@@ -9,6 +9,7 @@ use super::{
     build_secret_store, convert_transactions,
     accounts::WalletAccounts,
     addresses::attach_addresses,
+    secrets::account_mnemonic_seed,
     transactions::collect_tx_heights,
 };
 
@@ -43,7 +44,8 @@ pub enum RegtestActivations {
 enum AddressEncodingParams {
     /// The global network parameters matching the wallet's network record.
     Global(consensus::Network),
-    /// The caller-supplied activation schedule of a regtest wallet.
+    /// The activation schedule of a regtest wallet: the caller-supplied one,
+    /// or an empty one when the caller supplied none.
     Regtest(RegtestParams),
 }
 
@@ -69,10 +71,10 @@ impl Parameters for AddressEncodingParams {
 /// Selects the parameters for encoding the wallet's unified viewing keys and
 /// addresses.
 ///
-/// A regtest wallet with a caller-supplied activation schedule is encoded with
-/// regtest parameters that follow it. Without a schedule there are no regtest
-/// parameters to consult, and the wallet falls through to the network-record
-/// mapping, which encodes regtest material as for the test network.
+/// A regtest wallet is always encoded with regtest parameters, because the
+/// exported document declares the regtest network. They follow the
+/// caller-supplied activation schedule, or the wallet's own empty one when
+/// the caller supplies none; the encodings do not depend on the schedule.
 fn address_encoding_params(
     network_info: &NetworkInfo,
     regtest_activations: Option<&RegtestActivations>,
@@ -81,6 +83,7 @@ fn address_encoding_params(
         (Network::Regtest(_), Some(RegtestActivations::Schedule(schedule))) => {
             AddressEncodingParams::Regtest(schedule.clone())
         }
+        (Network::Regtest(unscheduled), None) => AddressEncodingParams::Regtest(unscheduled.clone()),
         _ => AddressEncodingParams::Global(network_info.to_address_encoding_network()),
     }
 }
@@ -109,10 +112,10 @@ fn export_network(network: &Network, regtest_activations: Option<&RegtestActivat
 /// `regtest_activations` supplies the network-upgrade activation schedule when
 /// exporting a regtest wallet, which the `wallet.dat` does not record; see
 /// [`RegtestActivations`]. The supplied parameters are also used to encode the
-/// wallet's unified viewing keys and addresses, giving them regtest HRPs. Pass
-/// `None` to export a regtest wallet without a schedule (an importer then
-/// trusts its own regtest parameters, and unified material is encoded as for
-/// the test network), or when exporting a mainnet or testnet wallet.
+/// wallet's unified viewing keys and addresses. Pass `None` to export a
+/// regtest wallet without a schedule (an importer then trusts its own regtest
+/// parameters), or when exporting a mainnet or testnet wallet. A regtest
+/// wallet's unified material has regtest HRPs in either case.
 pub fn migrate_to_zewif(
     wallet: &ZcashdWallet,
     export_height: BlockHeight,
@@ -126,7 +129,8 @@ pub fn migrate_to_zewif(
     let transactions = convert_transactions(wallet)?;
 
     // Accounts, addresses, received and sent outputs.
-    let mut accounts = build_accounts(wallet, &params)?;
+    let mnemonic_seed = account_mnemonic_seed(wallet)?;
+    let mut accounts = build_accounts(wallet, &params, mnemonic_seed.as_ref())?;
     attach_addresses(wallet, &mut accounts, &params)?;
     attach_received_outputs(wallet, &mut accounts)?;
     attach_sent_outputs(wallet, &mut accounts)?;
@@ -150,7 +154,7 @@ pub fn migrate_to_zewif(
     }
 
     // Sensitive material (omitted entirely for a viewing-only wallet).
-    if let Some(store) = build_secret_store(wallet)? {
+    if let Some(store) = build_secret_store(wallet, mnemonic_seed.as_ref())? {
         zewif.set_secrets(Secrets::Plain(store));
     }
 
@@ -277,9 +281,10 @@ mod tests {
     }
 
     #[test]
-    fn regtest_wallet_without_activations_encodes_as_testnet() {
+    fn regtest_wallet_without_activations_encodes_for_regtest() {
         let params = address_encoding_params(&regtest_network_info(), None);
-        assert_eq!(params.network_type(), NetworkType::Test);
+        assert_eq!(params.network_type(), NetworkType::Regtest);
+        assert_eq!(params.activation_height(NetworkUpgrade::Sapling), None);
     }
 
     #[test]

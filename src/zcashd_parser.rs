@@ -18,9 +18,9 @@ use crate::{
     zcashd_dump::DBKey,
     zcashd_wallet::{
         Address, BlockLocator, ClientVersion, DecryptionError, KeyMetadata, MasterKeyParams,
-        MnemonicHDChain, NetworkInfo, RecipientAddress, RecipientMapping, UfvkFingerprint,
+        MnemonicHDChain, MnemonicSeed, NetworkInfo, RecipientAddress, RecipientMapping, UfvkFingerprint,
         UnifiedAccountMetadata, UnifiedAccounts, UnifiedAddressMetadata, decrypt_master_key,
-        decrypt_secret,
+        decrypt_secret, encode_seed_fingerprint,
         orchard::OrchardNoteCommitmentTree,
         sapling::{SaplingKey, SaplingKeys, SaplingZPaymentAddress},
         sprout::{SproutKeys, SproutPaymentAddress, SproutSpendingKey},
@@ -856,6 +856,7 @@ impl<'a> ZcashdParser<'a> {
                 let bip39_mnemonic =
                     parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
                 self.mark_key_parsed(&key);
+                check_mnemonic_fingerprint(&bip39_mnemonic, &key.data, "cmnemonicphrase")?;
                 return Ok(Some(bip39_mnemonic));
             }
             return Ok(None);
@@ -869,6 +870,7 @@ impl<'a> ZcashdParser<'a> {
         let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
         let bip39_mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
         self.mark_key_parsed(&key);
+        check_mnemonic_fingerprint(&bip39_mnemonic, &key.data, "mnemonicphrase")?;
         Ok(Some(bip39_mnemonic))
     }
 
@@ -1252,6 +1254,31 @@ fn sapling_fvk_fingerprint(extfvk: &::sapling::zip32::ExtendedFullViewingKey) ->
 
 /// Whether a 32-byte secp256k1 scalar derives the given public key, used to
 /// confirm a decrypted transparent key (and thus the wallet passphrase).
+/// Checks that a mnemonic phrase record is keyed by the ZIP 32 fingerprint of
+/// the seed its phrase derives, as zcashd does when it loads the record.
+///
+/// A phrase that is empty or does not parse is not checked here;
+/// [`ZcashdWallet::mnemonic_seed`] reports it.
+fn check_mnemonic_fingerprint(
+    mnemonic: &Bip39Mnemonic,
+    fingerprint: &Data,
+    keyname: &'static str,
+) -> Result<(), Error> {
+    if mnemonic.mnemonic().is_empty() {
+        return Ok(());
+    }
+    let Ok(seed) = MnemonicSeed::from_mnemonic(mnemonic.clone()) else {
+        return Ok(());
+    };
+    let recorded = <[u8; 32]>::try_from(fingerprint.as_slice())
+        .ok()
+        .map(|bytes| encode_seed_fingerprint(&bytes));
+    if recorded.as_ref() != Some(seed.fingerprint()) {
+        return Err(Error::MnemonicFingerprintMismatch { keyname });
+    }
+    Ok(())
+}
+
 fn derived_pubkey_matches(scalar: &[u8; 32], pubkey: &PubKey) -> bool {
     let Ok(secret_key) = secp256k1::SecretKey::from_secret_bytes(*scalar) else {
         return false;
@@ -1356,6 +1383,45 @@ mod tests {
     /// `orchard_note_commitment_tree`, and transparent key records.
     fn v5() -> ClientVersion {
         ClientVersion::from_integer(5_000_050)
+    }
+
+    /// A `mnemonicphrase` record is accepted when it is keyed by the
+    /// fingerprint of the seed its phrase derives, and rejected otherwise, as
+    /// zcashd rejects it.
+    #[test]
+    fn mnemonicphrase_is_checked_against_its_record_fingerprint() {
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_entropy(vec![0u8; 32])
+            .expect("32 bytes of entropy");
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
+            .expect("a BIP-39 seed has a fingerprint")
+            .to_bytes();
+        // The record value is the language (English is 0) and the phrase as
+        // a length-prefixed string; a 24-word English phrase is under 253
+        // bytes, so its length prefix is one byte.
+        let phrase = mnemonic.phrase();
+        let mut value = 0u32.to_le_bytes().to_vec();
+        value.push(u8::try_from(phrase.len()).expect("a short phrase"));
+        value.extend_from_slice(phrase.as_bytes());
+        let parse_keyed_by = |key: &[u8; 32]| {
+            let dump = dump_with_records(vec![(
+                make_bdb_key("mnemonicphrase", key),
+                Data::from_slice(&value),
+            )]);
+            ZcashdParser::new(&dump, ParseOptions::new())
+                .parse_mnemonic_phrase(None)
+                .map(|parsed| parsed.map(|m| m.mnemonic().to_string()))
+        };
+
+        assert!(matches!(
+            parse_keyed_by(&fingerprint),
+            Ok(Some(parsed)) if parsed == phrase
+        ));
+        assert!(matches!(
+            parse_keyed_by(&[0xBBu8; 32]),
+            Err(Error::MnemonicFingerprintMismatch {
+                keyname: "mnemonicphrase"
+            })
+        ));
     }
 
     /// A `unifiedfvk` record is read when the wallet has neither a

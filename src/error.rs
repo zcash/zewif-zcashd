@@ -106,6 +106,12 @@ pub enum Error {
     #[error("decrypted {keyname} record is corrupt: it does not derive its stored key")]
     CorruptedEncryptedKey { keyname: &'static str },
 
+    /// A mnemonic phrase record is stored under a key that is not the ZIP 32
+    /// fingerprint of the seed its phrase derives. zcashd rejects such a
+    /// record as corrupt.
+    #[error("{keyname} record is corrupt: it is not keyed by its seed's fingerprint")]
+    MnemonicFingerprintMismatch { keyname: &'static str },
+
     /// A wallet contains both the plaintext and the encrypted variant of the
     /// same key type (e.g. both `key` and `ckey`). zcashd erases the plaintext
     /// records when encrypting, so their coexistence indicates a corrupt or

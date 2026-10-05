@@ -6,31 +6,9 @@ use zewif::{
 };
 
 use crate::migrate::MigrateError;
-use crate::{ZcashdWallet, migrate::addresses::sprout_address_string};
-
-/// The raw ZIP-32 fingerprint bytes of the wallet's mnemonic seed, if a
-/// mnemonic is present. Taken from the mnemonic HD chain, where zcashd records
-/// them directly; key metadata `seed_fp` records reference the same bytes.
-pub(crate) fn mnemonic_seed_fp_bytes(wallet: &ZcashdWallet) -> Option<[u8; 32]> {
-    let mnemonic = wallet.bip39_mnemonic()?;
-    if mnemonic.mnemonic().is_empty() {
-        return None;
-    }
-    wallet
-        .mnemonic_hd_chain()?
-        .seed_fp()
-        .as_slice()
-        .try_into()
-        .ok()
-}
-
-/// The ZIP-32 seed fingerprint of the wallet's mnemonic seed, if a mnemonic is
-/// present.
-pub(crate) fn mnemonic_seed_fingerprint(wallet: &ZcashdWallet) -> Option<SeedFingerprint> {
-    Some(crate::zcashd_wallet::encode_seed_fingerprint(
-        &mnemonic_seed_fp_bytes(wallet)?,
-    ))
-}
+use crate::{
+    ZcashdWallet, migrate::addresses::sprout_address_string, zcashd_wallet::MnemonicSeed,
+};
 
 /// The BIP-39 mnemonic and ZIP-32 seed fingerprint that zcashd derives from a
 /// pre-mnemonic (pre-v4.7.0) legacy HD seed when upgrading a wallet to mnemonic
@@ -44,25 +22,31 @@ pub(crate) fn mnemonic_seed_fingerprint(wallet: &ZcashdWallet) -> Option<SeedFin
 /// imported transparent addresses are retained. The fingerprint is computed
 /// over the mnemonic's 64-byte seed, matching what the importer recomputes and
 /// what zcashd would have recorded on upgrade.
-pub(crate) fn derive_legacy_mnemonic_seed(
-    seed: &LegacySeed,
-) -> Result<(Bip39Mnemonic, SeedFingerprint), MigrateError> {
+pub(crate) fn derive_legacy_mnemonic_seed(seed: &LegacySeed) -> Result<MnemonicSeed, MigrateError> {
     let legacy_seed = secrecy::SecretVec::new(seed.as_slice().to_vec());
     let mnemonic = zcash_keys::keys::zcashd::derive_mnemonic(&legacy_seed)
         .ok_or(MigrateError::InvalidLegacySeedLength)?;
-    let fp = zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
-        .ok_or(MigrateError::InvalidLegacySeedLength)?;
-    Ok((
-        Bip39Mnemonic::new(mnemonic.phrase(), Some(MnemonicLanguage::English)),
-        crate::zcashd_wallet::encode_seed_fingerprint(&fp.to_bytes()),
-    ))
+    Ok(MnemonicSeed::from_mnemonic(Bip39Mnemonic::new(
+        mnemonic.phrase(),
+        Some(MnemonicLanguage::English),
+    ))?)
 }
 
-/// The mnemonic seed derived from the wallet's legacy HD seed, if it has one.
-/// See [`derive_legacy_mnemonic_seed`].
-pub(crate) fn legacy_mnemonic_seed(
+/// The mnemonic seed from which zcashd derives its post-v4.7.0 accounts,
+/// where recoverable: the wallet's own recorded mnemonic, or — for a
+/// pre-mnemonic wallet with a legacy HD seed — the mnemonic zcashd's own
+/// upgrade would derive from that seed. `None` when the wallet carries no
+/// seed material at all.
+///
+/// A migration calls this once and passes the result to both account and
+/// secret-store construction, so the two agree and the BIP-39 seed is
+/// derived once.
+pub(crate) fn account_mnemonic_seed(
     wallet: &ZcashdWallet,
-) -> Result<Option<(Bip39Mnemonic, SeedFingerprint)>, MigrateError> {
+) -> Result<Option<MnemonicSeed>, MigrateError> {
+    if let Some(recorded) = wallet.mnemonic_seed()? {
+        return Ok(Some(recorded));
+    }
     wallet
         .legacy_hd_seed()
         .map(derive_legacy_mnemonic_seed)
@@ -90,25 +74,23 @@ pub(crate) fn legacy_seed_fingerprint(wallet: &ZcashdWallet) -> Result<Option<Se
 /// Sprout spending keys (keyed by address).
 ///
 /// Returns `None` when no secret material is present (a viewing-only export).
-pub(crate) fn build_secret_store(wallet: &ZcashdWallet) -> Result<Option<SecretStore>, MigrateError> {
+///
+/// `mnemonic_seed` is the result of [`account_mnemonic_seed`] for `wallet`.
+pub(crate) fn build_secret_store(
+    wallet: &ZcashdWallet,
+    mnemonic_seed: Option<&MnemonicSeed>,
+) -> Result<Option<SecretStore>, MigrateError> {
     let mut store = SecretStore::new();
 
     // Seeds. The mnemonic seed is recorded directly on v4.7.0+ wallets;
     // for a pre-mnemonic wallet with a legacy HD seed it is re-derived from
     // that seed exactly as zcashd's upgrade would, so the legacy account can
     // be imported as a seed-derived account.
-    match (mnemonic_seed_fingerprint(wallet), wallet.bip39_mnemonic()) {
-        (Some(fp), Some(mnemonic)) => {
-            store.add_seed(SeedEntry::new(
-                fp,
-                SeedMaterial::Bip39Mnemonic(mnemonic.clone()),
-            ));
-        }
-        _ => {
-            if let Some((mnemonic, fp)) = legacy_mnemonic_seed(wallet)? {
-                store.add_seed(SeedEntry::new(fp, SeedMaterial::Bip39Mnemonic(mnemonic)));
-            }
-        }
+    if let Some(seed) = mnemonic_seed {
+        store.add_seed(SeedEntry::new(
+            seed.fingerprint().clone(),
+            SeedMaterial::Bip39Mnemonic(seed.mnemonic().clone()),
+        ));
     }
     // The raw pre-mnemonic legacy seed is also retained, for recovery of
     // legacy Sapling keys derived under the pre-v4.7.0 scheme.
@@ -267,7 +249,8 @@ mod tests {
         // bytes. All-zero entropy is the canonical BIP-39 test vector
         // (23 * "abandon" + "art").
         let seed = LegacySeed::from_vec(vec![0u8; 32]).expect("32 bytes");
-        let (mnemonic, fp) = derive_legacy_mnemonic_seed(&seed).expect("valid seed");
+        let derived = derive_legacy_mnemonic_seed(&seed).expect("valid seed");
+        let (mnemonic, fp) = (derived.mnemonic(), derived.fingerprint());
 
         assert_eq!(
             mnemonic.mnemonic(),
@@ -278,6 +261,9 @@ mod tests {
         // The fingerprint is canonical (Bech32m over the ZIP-32 fingerprint of
         // the mnemonic's 64-byte BIP-39 seed) and deterministic.
         assert!(fp.encoding().starts_with("zip32seedfp1"));
-        assert_eq!(fp, derive_legacy_mnemonic_seed(&seed).unwrap().1);
+        assert_eq!(
+            fp,
+            derive_legacy_mnemonic_seed(&seed).unwrap().fingerprint()
+        );
     }
 }

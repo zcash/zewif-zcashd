@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 
 use sapling::zip32::DiversifiableFullViewingKey;
-use zcash_keys::keys::{UnifiedFullViewingKey, zcashd::ZcashdHdDerivation};
+use zcash_keys::keys::{
+    UnifiedFullViewingKey,
+    transparent::{AccountPubKey, TransparentKeyScope},
+    zcashd::ZcashdHdDerivation,
+};
 use zcash_protocol::consensus::{self, NetworkConstants};
 
 use zewif::{
     Account, AccountPurpose, AccountViewingKey, DerivationInfo, DerivedKeySource, KeyScope,
-    KeySource, NonHardenedChildIndex, sapling::SaplingIncomingViewingKey,
+    KeySource, NonHardenedChildIndex, SeedFingerprint, sapling::SaplingIncomingViewingKey,
 };
 
 use crate::migrate::MigrateError;
 use crate::{
     ZcashdWallet,
-    migrate::secrets::{legacy_mnemonic_seed, mnemonic_seed_fingerprint, sapling_hrps},
-    zcashd_wallet::{UfvkFingerprint, encode_seed_fingerprint},
+    migrate::secrets::sapling_hrps,
+    zcashd_wallet::{MnemonicSeed, UfvkFingerprint, encode_seed_fingerprint},
 };
 
 /// The ZIP-32 account index zcashd reserves for its legacy pool of
@@ -49,13 +53,20 @@ pub(crate) struct WalletAccounts {
     /// Maps each Sapling incoming viewing key that an account carries to
     /// that account's index in [`Self::accounts`] and the key's scope, used
     /// to route Sapling addresses and received notes. It covers the external
-    /// and internal IVKs of each legacy Sapling account's key and of each
-    /// unified account's Sapling component. The IVK is the join
+    /// and internal IVKs of each legacy Sapling account's key and of the
+    /// Sapling component of each unified account and of the legacy
+    /// account's UFVK. The IVK is the join
     /// key because zcashd indexes both record kinds by IVK (`sapzaddr`
     /// records and `SaplingNoteData`); it is migration-internal routing
     /// metadata only. The viewing capability each account exports is the
     /// full viewing key it carries.
     pub sapling_routes: HashMap<SaplingIncomingViewingKey, (usize, KeyScope)>,
+    /// Maps a seed fingerprint and a BIP 44 account index to the index in
+    /// [`Self::accounts`] of the account whose viewing key is derived there,
+    /// with that viewing key's transparent component, used to route
+    /// seed-derived transparent keys. It covers each unified account and,
+    /// when it carries a UFVK, the legacy account.
+    pub transparent_routes: HashMap<(SeedFingerprint, u32), (usize, AccountPubKey)>,
     /// Index of the synthesized legacy account (transparent and Sprout
     /// material, and any Sapling material not attributable to a spending
     /// key).
@@ -76,11 +87,13 @@ pub(crate) struct WalletAccounts {
 pub(crate) fn build_accounts(
     wallet: &ZcashdWallet,
     params: &impl consensus::Parameters,
+    mnemonic_seed: Option<&MnemonicSeed>,
 ) -> Result<WalletAccounts, MigrateError> {
     let mut accounts = Vec::new();
     let mut ufvk_index = HashMap::new();
     let mut unified = Vec::new();
     let mut sapling_routes = HashMap::new();
+    let mut transparent_routes = HashMap::new();
 
     let unified_accounts = wallet.unified_accounts();
 
@@ -117,6 +130,12 @@ pub(crate) fn build_accounts(
         account.set_purpose(AccountPurpose::Spending);
 
         let idx = accounts.len();
+        if let Some(account_pubkey) = ufvk.p2pkh() {
+            transparent_routes.insert(
+                (meta.seed_fingerprint().clone(), meta.zip32_account_id()),
+                (idx, account_pubkey.clone()),
+            );
+        }
         ufvk_index.insert(*ufvk_fp, idx);
         unified.push((idx, ufvk.clone()));
         if let Some(dfvk) = ufvk.sapling() {
@@ -156,6 +175,32 @@ pub(crate) fn build_accounts(
         accounts.push(account);
     }
 
+    // The legacy account's viewing key. zcashd reserves ZIP 32 account
+    // 0x7FFFFFFF, derived from the post-v4.7.0 mnemonic seed, as the pool for
+    // its legacy material: pre-v4.7.0 transparent addresses derived from
+    // system randomness, and post-v4.7.0 `getnewaddress` / `z_getnewaddress`
+    // keys derived under that account. Where the mnemonic (or, for a
+    // pre-mnemonic wallet, the mnemonic zcashd's upgrade would derive from
+    // its legacy HD seed) is recoverable, the account's full viewing key is
+    // derived from it here, so that the account imports from that location
+    // like any other seed-derived account — including into viewing-only
+    // wallets. A wallet with no seed material at all falls back to a bare
+    // transparent address set.
+    let legacy_account_key = match mnemonic_seed {
+        Some(seed) => {
+            use secrecy::ExposeSecret;
+            let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+                params,
+                seed.seed().expose_secret(),
+                zip32::AccountId::try_from(ZCASHD_LEGACY_ACCOUNT)
+                    .expect("0x7FFFFFFF is a valid ZIP 32 account identifier"),
+            )
+            .map_err(MigrateError::LegacyAccountDerivation)?;
+            Some((usk.to_unified_full_viewing_key(), seed.fingerprint().clone()))
+        }
+        None => None,
+    };
+
     // Legacy Sapling spending keys: one account per key, mirroring zcashd's
     // treatment of each `z_getnewaddress` key as a separate pool of funds.
     // Each account carries the key's extended full viewing key, so a
@@ -169,7 +214,7 @@ pub(crate) fn build_accounts(
     // derivation, so such keys are identified by their material rather than
     // by metadata. An account for one would view funds that already belong to
     // the covering account. The comparison covers every stored UFVK, each of
-    // which has an account above.
+    // which has an account above, and the legacy account's UFVK.
     let sapling_dfvks: Vec<DiversifiableFullViewingKey> = wallet
         .sapling_keys()
         .keypairs()
@@ -179,6 +224,7 @@ pub(crate) fn build_accounts(
         unified_accounts
             .full_viewing_keys
             .values()
+            .chain(legacy_account_key.iter().map(|(ufvk, _)| ufvk))
             .filter_map(|ufvk| ufvk.sapling()),
         &sapling_dfvks,
     );
@@ -222,28 +268,22 @@ pub(crate) fn build_accounts(
     }
 
     // The synthesized legacy account: a hybrid pool holding transparent,
-    // legacy Sapling, and Sprout addresses (zcashd account 0x7FFFFFFF).
-    let mut legacy = Account::new(AccountViewingKey::TransparentAddressSet);
-    legacy.set_name("Legacy");
-    // zcashd derives the keys of account index 0x7FFFFFFF from the mnemonic
-    // seed: post-v4.7.0 `getnewaddress` transparent keys
-    // (m/44'/coin'/0x7FFFFFFF'/change/index) and post-v4.7.0 `z_getnewaddress`
-    // Sapling keys (m/32'/coin'/0x7FFFFFFF'/idx'). A v4.7.0+ wallet records that
-    // mnemonic directly. A pre-mnemonic wallet records none, but if it carries a
-    // legacy HD seed then zcashd's own upgrade would re-derive the mnemonic from
-    // it; reproducing that (`legacy_mnemonic_seed`) lets the legacy account —
-    // and the imported transparent addresses attached to it — import as a
-    // seed-derived account. A wallet with neither a mnemonic nor a legacy seed
-    // (a bare set of imported addresses) has no derivation root, so its legacy
-    // account remains a bag of imported material.
-    let legacy_seed_fp = match mnemonic_seed_fingerprint(wallet) {
-        Some(fp) => Some(fp),
-        None => legacy_mnemonic_seed(wallet)?.map(|(_, fp)| fp),
+    // legacy Sapling, and Sprout addresses (zcashd account 0x7FFFFFFF; see
+    // `legacy_account_key` above for its derivation).
+    let mut legacy = match &legacy_account_key {
+        Some((ufvk, _)) => Account::new(AccountViewingKey::Ufvk(
+            zewif::UnifiedFullViewingKey::new(
+                ufvk.encode(params)
+                    .map_err(MigrateError::LegacyAccountUfvkEncoding)?,
+            ),
+        )),
+        None => Account::new(AccountViewingKey::TransparentAddressSet),
     };
-    match legacy_seed_fp {
-        Some(seed_fp) => {
+    legacy.set_name("Legacy");
+    match &legacy_account_key {
+        Some((_, seed_fp)) => {
             legacy.set_key_source(KeySource::Derived(DerivedKeySource::new(
-                seed_fp,
+                seed_fp.clone(),
                 ZCASHD_LEGACY_ACCOUNT,
                 None,
             )));
@@ -254,6 +294,20 @@ pub(crate) fn build_accounts(
     legacy.set_purpose(AccountPurpose::Spending);
 
     let legacy_index = accounts.len();
+    if let Some((ufvk, seed_fp)) = &legacy_account_key
+        && let Some(account_pubkey) = ufvk.p2pkh()
+    {
+        transparent_routes.insert(
+            (seed_fp.clone(), ZCASHD_LEGACY_ACCOUNT),
+            (legacy_index, account_pubkey.clone()),
+        );
+    }
+    if let Some(dfvk) = legacy_account_key
+        .as_ref()
+        .and_then(|(ufvk, _)| ufvk.sapling())
+    {
+        insert_sapling_routes(&mut sapling_routes, legacy_index, dfvk);
+    }
     accounts.push(legacy);
 
     Ok(WalletAccounts {
@@ -261,6 +315,7 @@ pub(crate) fn build_accounts(
         ufvk_index,
         unified,
         sapling_routes,
+        transparent_routes,
         legacy_index,
     })
 }
@@ -390,6 +445,54 @@ pub(crate) fn scope_for_change(change: u32) -> KeyScope {
     }
 }
 
+/// The BIP 43 purpose of a BIP 44 path, as zcashd writes its hardened path
+/// component.
+const BIP44_PURPOSE_COMPONENT: &str = "44'";
+
+/// The number of components in a BIP 44 path, counting the leading `m`.
+const BIP44_PATH_COMPONENTS: usize = 6;
+
+/// The account that derives the transparent key `pubkey`, and the key's
+/// derivation under that account.
+///
+/// The key's metadata names a candidate: the account at the seed with
+/// fingerprint `seed_fp` and at the account index of the BIP 44 path
+/// `m/44'/<coin>'/<account>'/<change>/<address_index>`. The candidate is
+/// returned only if its viewing key derives `pubkey`, in its compressed
+/// serialization, at that change and address index, so a returned
+/// derivation is one from which the account reproduces the key's address.
+///
+/// Returns `None` when the key records no seed or path, when the path is not
+/// a BIP 44 path, when `routes` has no account at that location, or when
+/// that account derives another key there.
+pub(crate) fn transparent_key_route(
+    pubkey: &[u8],
+    seed_fp: Option<&[u8; 32]>,
+    hd_keypath: Option<&str>,
+    routes: &HashMap<(SeedFingerprint, u32), (usize, AccountPubKey)>,
+) -> Option<(usize, DerivationInfo)> {
+    let keypath = hd_keypath?;
+    let components: Vec<&str> = keypath.split('/').collect();
+    if components.len() != BIP44_PATH_COMPONENTS || components[1] != BIP44_PURPOSE_COMPONENT {
+        return None;
+    }
+    let account = components[3].strip_suffix('\'')?.parse::<u32>().ok()?;
+    let derivation = derivation_info_from_keypath(keypath)?;
+    let (index, account_pubkey) = routes.get(&(encode_seed_fingerprint(seed_fp?), account))?;
+
+    let derived = account_pubkey
+        .derive_address_pubkey(
+            TransparentKeyScope::custom(u32::from(derivation.change()))?,
+            zcash_keys::keys::transparent::NonHardenedChildIndex::from_index(u32::from(
+                derivation.address_index(),
+            ))?,
+        )
+        .ok()?;
+    // The address is the hash of the stored serialization, and an account
+    // derives the address of the compressed one, so the bytes must match.
+    (pubkey == derived.serialize()).then_some((*index, derivation))
+}
+
 /// Parse the trailing non-hardened `<change>/<address_index>` components of an
 /// HD keypath into [`DerivationInfo`], returning `None` for any path whose
 /// last two segments are not both non-hardened integers.
@@ -406,6 +509,101 @@ pub(crate) fn derivation_info_from_keypath(keypath: &str) -> Option<DerivationIn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A seed-derived transparent key routes to the account at its seed and
+    /// BIP 44 account index, with its change and address index, when that
+    /// account derives the key. A key at a location no account is derived
+    /// from has no route, and neither has a key whose metadata names a
+    /// location where the account derives another key.
+    #[test]
+    fn transparent_key_routes_to_the_account_that_derives_it() {
+        let seed = [0x11u8; 32];
+        let account_pubkey = |account: u32| {
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(
+                &zcash_protocol::consensus::MAIN_NETWORK,
+                &seed,
+                zip32::AccountId::try_from(account).expect("a valid account id"),
+            )
+            .expect("derives")
+            .to_unified_full_viewing_key()
+            .p2pkh()
+            .expect("the UFVK has a transparent component")
+            .clone()
+        };
+        let key_at = |account: u32, change: u32, index: u32| {
+            account_pubkey(account)
+                .derive_address_pubkey(
+                    TransparentKeyScope::custom(change).expect("a non-hardened change index"),
+                    zcash_keys::keys::transparent::NonHardenedChildIndex::from_index(index)
+                        .expect("a non-hardened address index"),
+                )
+                .expect("derives")
+                .serialize()
+        };
+        let routes = HashMap::from([
+            (
+                (encode_seed_fingerprint(&seed), 0),
+                (FIRST_ACCOUNT, account_pubkey(0)),
+            ),
+            (
+                (encode_seed_fingerprint(&seed), ZCASHD_LEGACY_ACCOUNT),
+                (SECOND_ACCOUNT, account_pubkey(ZCASHD_LEGACY_ACCOUNT)),
+            ),
+        ]);
+        let route = |pubkey: &[u8], seed_fp: Option<&[u8; 32]>, path: Option<&str>| {
+            transparent_key_route(pubkey, seed_fp, path, &routes).map(|(account, info)| {
+                (
+                    account,
+                    u32::from(info.change()),
+                    u32::from(info.address_index()),
+                )
+            })
+        };
+        let key = key_at(0, 0, 3);
+        let legacy_key = key_at(ZCASHD_LEGACY_ACCOUNT, 1, 7);
+        let uncompressed_key = secp256k1::PublicKey::from_slice(&key)
+            .expect("a valid public key")
+            .serialize_uncompressed();
+
+        assert_eq!(
+            [
+                route(&key, Some(&seed), Some("m/44'/133'/0'/0/3")),
+                route(
+                    &legacy_key,
+                    Some(&seed),
+                    Some("m/44'/133'/2147483647'/1/7")
+                ),
+                // The account derives another key at this location.
+                route(&key, Some(&seed), Some("m/44'/133'/0'/0/4")),
+                route(&legacy_key, Some(&seed), Some("m/44'/133'/0'/1/7")),
+                // The stored serialization has another address.
+                route(&uncompressed_key, Some(&seed), Some("m/44'/133'/0'/0/3")),
+                // No account is derived at this location.
+                route(&key_at(4, 0, 3), Some(&seed), Some("m/44'/133'/4'/0/3")),
+                route(&key, Some(&[0x22u8; 32]), Some("m/44'/133'/0'/0/3")),
+                // The metadata does not name a location.
+                route(&key, Some(&seed), Some("m/32'/133'/0'/0/3")),
+                route(&key, Some(&seed), None),
+                route(&key, None, Some("m/44'/133'/0'/0/3")),
+            ],
+            [
+                Some((FIRST_ACCOUNT, 0, 3)),
+                Some((SECOND_ACCOUNT, 1, 7)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    /// Two distinct indices into the account list.
+    const FIRST_ACCOUNT: usize = 1;
+    const SECOND_ACCOUNT: usize = 5;
 
     #[test]
     fn keypath_parses_canonical_bip44_path() {
