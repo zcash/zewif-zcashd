@@ -36,7 +36,7 @@ zcash_encoding = "0.5"
 zcash_keys = { version = "0.17", features = ["transparent-inputs", "sapling", "orchard", "zcashd-compat"] }
 zcash_primitives = "0.31"
 zcash_protocol = { version = "0.11", features = ["local-consensus"] }
-zcash_transparent = { version = "0.11", features = ["transparent-inputs"] }
+zcash_transparent = { version = "0.12", features = ["transparent-inputs"] }
 secp256k1 = "0.33"
 secrecy = "0.8"
 zip32 = "0.3"
