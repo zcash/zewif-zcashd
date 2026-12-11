@@ -11,9 +11,10 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use common::require_fixture_dump;
+use zcash_protocol::consensus::BranchId;
 use zewif::{BlockHeight, KeySource, Network, RegtestParams};
 use zewif_zcashd::{
     DBKey, Error, ParseOptions, RegtestActivations, ZcashdDump, ZcashdParser, ZcashdWallet,
@@ -24,6 +25,9 @@ const FIXTURE: &str = "pre-sapling-regtest-wallet.dat";
 
 /// The chain tip height at the time the fixture wallet was captured.
 const EXPORT_HEIGHT: u32 = 349;
+
+/// The height at which the fixture chain activated Overwinter.
+const OVERWINTER_HEIGHT: u32 = 200;
 
 /// The wallet's own transparent addresses, as reported by zcashd.
 const T_ADDRS: [&str; 4] = [
@@ -97,19 +101,10 @@ fn migrates_to_a_single_imported_legacy_account() {
     // The fixture chain activated Overwinter at height 200 and nothing later;
     // regtest activation schedules live in node configuration, not the
     // wallet, so the export supplies them.
-    let activations = RegtestActivations::Local(zcash_protocol::local_consensus::LocalNetwork {
-        overwinter: Some(zcash_protocol::consensus::BlockHeight::from_u32(200)),
-        sapling: None,
-        blossom: None,
-        heartwood: None,
-        canopy: None,
-        nu5: None,
-        nu6: None,
-        nu6_1: None,
-        nu6_2: None,
-        nu6_3: None,
-        nu7: None,
-    });
+    let activations = RegtestActivations::Schedule(RegtestParams::new(BTreeMap::from([(
+        u32::from(BranchId::Overwinter),
+        OVERWINTER_HEIGHT,
+    )])));
 
     let zewif = migrate_to_zewif(
         &wallet,

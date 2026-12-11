@@ -7,6 +7,22 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.1.0-rc.7] - 2026-12-11
+
+### Changed
+- Migrated to the librustzcash NU8 pre-releases: `zcash_address` 0.15.0-pre.1,
+  `zcash_keys` 0.18.0-pre.1, `zcash_primitives` 0.32.0-pre.1, `zcash_protocol`
+  0.12.0-pre.1 and `zcash_transparent` 0.13.0-pre.1, together with
+  `zcash_encoding` 0.6.0-pre.0, `orchard` 0.17.0-pre.0 and `sapling-crypto`
+  0.10.0-pre.0. These requirements are exact.
+- MSRV is now 1.91.
+- `RegtestActivations::Schedule` replaces `RegtestActivations::Local`. It takes
+  the regtest activation schedule as a `zewif::RegtestParams`, a map from
+  consensus branch ID to activation height, instead of a `zcash_protocol`
+  `LocalNetwork`. A caller no longer needs the `zcash_protocol` version this
+  crate is built on, and the schedule can carry an upgrade that version does
+  not know. The exported document records the schedule as given.
+
 ## [0.1.0-rc.6] - 2026-10-30
 
 ### Fixed

@@ -1,7 +1,4 @@
-use std::collections::BTreeMap;
-
-use zcash_protocol::consensus::{self, BranchId, NetworkType, NetworkUpgrade, Parameters};
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::consensus::{self, NetworkType, NetworkUpgrade, Parameters};
 use zewif::{BlockHash, BlockHeight, Network, RegtestParams, Secrets, Zewif, ZewifWallet};
 
 use crate::migrate::MigrateError;
@@ -25,35 +22,14 @@ use super::{
 /// activation schedules are fixed by the protocol.
 #[non_exhaustive]
 pub enum RegtestActivations {
-    /// The local consensus parameters the wallet was recorded against, supplied
-    /// directly by the caller. This is the mode for an offline export, with no
-    /// running node to consult.
-    Local(LocalNetwork),
-}
-
-/// Builds the ZeWIF regtest activation schedule — a map from consensus branch ID
-/// to activation height — from a set of local consensus parameters. Upgrades
-/// that the parameters leave unactivated are omitted.
-fn regtest_params_from_local(local: &LocalNetwork) -> RegtestParams {
-    let mut activations = BTreeMap::new();
-    for (height, branch_id) in [
-        (local.overwinter, BranchId::Overwinter),
-        (local.sapling, BranchId::Sapling),
-        (local.blossom, BranchId::Blossom),
-        (local.heartwood, BranchId::Heartwood),
-        (local.canopy, BranchId::Canopy),
-        (local.nu5, BranchId::Nu5),
-        (local.nu6, BranchId::Nu6),
-        (local.nu6_1, BranchId::Nu6_1),
-        (local.nu6_2, BranchId::Nu6_2),
-        (local.nu6_3, BranchId::Nu6_3),
-        (local.nu7, BranchId::Nu7),
-    ] {
-        if let Some(height) = height {
-            activations.insert(u32::from(branch_id), u32::from(height));
-        }
-    }
-    RegtestParams::new(activations)
+    /// The activation schedule the wallet was recorded against, supplied
+    /// directly by the caller as a map from consensus branch ID to activation
+    /// height. This is the mode for an offline export, with no running node to
+    /// consult.
+    ///
+    /// The schedule is recorded in the exported document as given. An upgrade
+    /// it leaves out never activates.
+    Schedule(RegtestParams),
 }
 
 /// The consensus parameters used to encode HRP-bearing material — unified full
@@ -67,22 +43,25 @@ fn regtest_params_from_local(local: &LocalNetwork) -> RegtestParams {
 enum AddressEncodingParams {
     /// The global network parameters matching the wallet's network record.
     Global(consensus::Network),
-    /// Caller-supplied local parameters for a regtest wallet.
-    Local(LocalNetwork),
+    /// The caller-supplied activation schedule of a regtest wallet.
+    Regtest(RegtestParams),
 }
 
 impl Parameters for AddressEncodingParams {
     fn network_type(&self) -> NetworkType {
         match self {
             Self::Global(network) => network.network_type(),
-            Self::Local(local) => local.network_type(),
+            Self::Regtest(_) => NetworkType::Regtest,
         }
     }
 
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<consensus::BlockHeight> {
         match self {
             Self::Global(network) => network.activation_height(nu),
-            Self::Local(local) => local.activation_height(nu),
+            Self::Regtest(schedule) => schedule
+                .activations()
+                .get(&u32::from(nu.branch_id()))
+                .map(|height| consensus::BlockHeight::from_u32(*height)),
         }
     }
 }
@@ -91,7 +70,7 @@ impl Parameters for AddressEncodingParams {
 /// addresses.
 ///
 /// A regtest wallet with a caller-supplied activation schedule is encoded with
-/// those local (regtest) parameters. Without a schedule there are no regtest
+/// regtest parameters that follow it. Without a schedule there are no regtest
 /// parameters to consult, and the wallet falls through to the network-record
 /// mapping, which encodes regtest material as for the test network.
 fn address_encoding_params(
@@ -99,8 +78,8 @@ fn address_encoding_params(
     regtest_activations: Option<&RegtestActivations>,
 ) -> AddressEncodingParams {
     match (network_info.network(), regtest_activations) {
-        (Network::Regtest(_), Some(RegtestActivations::Local(local))) => {
-            AddressEncodingParams::Local(*local)
+        (Network::Regtest(_), Some(RegtestActivations::Schedule(schedule))) => {
+            AddressEncodingParams::Regtest(schedule.clone())
         }
         _ => AddressEncodingParams::Global(network_info.to_address_encoding_network()),
     }
@@ -114,8 +93,8 @@ fn address_encoding_params(
 /// wallet's own network is used unchanged.
 fn export_network(network: &Network, regtest_activations: Option<&RegtestActivations>) -> Network {
     match (network, regtest_activations) {
-        (Network::Regtest(_), Some(RegtestActivations::Local(local))) => {
-            Network::Regtest(regtest_params_from_local(local))
+        (Network::Regtest(_), Some(RegtestActivations::Schedule(schedule))) => {
+            Network::Regtest(schedule.clone())
         }
         _ => network.clone(),
     }
@@ -210,59 +189,47 @@ fn set_account_birthdays(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use zcash_address::unified::{self, Encoding, Ufvk};
     use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
-    use zcash_protocol::consensus::BlockHeight as ConsensusBlockHeight;
+    use zcash_protocol::consensus::BranchId;
 
     use super::*;
 
-    /// A regtest network activating every upgrade at a distinct height, so the
-    /// branch-ID-to-height mapping can be checked unambiguously.
-    fn distinct_local_network() -> LocalNetwork {
-        LocalNetwork {
-            overwinter: Some(ConsensusBlockHeight::from_u32(1)),
-            sapling: Some(ConsensusBlockHeight::from_u32(2)),
-            blossom: Some(ConsensusBlockHeight::from_u32(3)),
-            heartwood: Some(ConsensusBlockHeight::from_u32(4)),
-            canopy: Some(ConsensusBlockHeight::from_u32(5)),
-            nu5: Some(ConsensusBlockHeight::from_u32(6)),
-            nu6: Some(ConsensusBlockHeight::from_u32(7)),
-            nu6_1: Some(ConsensusBlockHeight::from_u32(8)),
-            nu6_2: Some(ConsensusBlockHeight::from_u32(9)),
-            nu6_3: Some(ConsensusBlockHeight::from_u32(10)),
-            nu7: Some(ConsensusBlockHeight::from_u32(11)),
-        }
+    /// The height at which the test schedule activates Sapling.
+    const SAPLING_HEIGHT: u32 = 2;
+    /// The height at which the test schedule activates NU5.
+    const NU5_HEIGHT: u32 = 6;
+
+    /// A regtest schedule that activates Sapling and NU5 at distinct heights
+    /// and no other upgrade.
+    fn test_schedule() -> RegtestParams {
+        RegtestParams::new(BTreeMap::from([
+            (u32::from(BranchId::Sapling), SAPLING_HEIGHT),
+            (u32::from(BranchId::Nu5), NU5_HEIGHT),
+        ]))
     }
 
     #[test]
-    fn local_network_converts_to_branch_id_keyed_schedule() {
-        let params = regtest_params_from_local(&distinct_local_network());
+    fn schedule_supplies_activation_heights() {
+        let activations = RegtestActivations::Schedule(test_schedule());
+        let params = address_encoding_params(&regtest_network_info(), Some(&activations));
         assert_eq!(
-            params.activations().get(&u32::from(BranchId::Sapling)),
-            Some(&2)
-        );
-        assert_eq!(params.activations().get(&u32::from(BranchId::Nu5)), Some(&6));
-        assert_eq!(
-            params.activations().get(&u32::from(BranchId::Nu6_2)),
-            Some(&9)
+            params.activation_height(NetworkUpgrade::Sapling),
+            Some(consensus::BlockHeight::from_u32(SAPLING_HEIGHT))
         );
         assert_eq!(
-            params.activations().get(&u32::from(BranchId::Nu6_3)),
-            Some(&10)
+            params.activation_height(NetworkUpgrade::Nu5),
+            Some(consensus::BlockHeight::from_u32(NU5_HEIGHT))
         );
     }
 
     #[test]
-    fn unactivated_upgrades_are_omitted() {
-        let mut local = distinct_local_network();
-        local.nu6_2 = None;
-        let params = regtest_params_from_local(&local);
-        assert!(
-            params
-                .activations()
-                .get(&u32::from(BranchId::Nu6_2))
-                .is_none()
-        );
+    fn upgrades_missing_from_the_schedule_never_activate() {
+        let activations = RegtestActivations::Schedule(test_schedule());
+        let params = address_encoding_params(&regtest_network_info(), Some(&activations));
+        assert_eq!(params.activation_height(NetworkUpgrade::Nu6_2), None);
     }
 
     fn regtest_network_info() -> NetworkInfo {
@@ -279,7 +246,7 @@ mod tests {
 
     #[test]
     fn regtest_wallet_with_activations_encodes_regtest_hrps() {
-        let activations = RegtestActivations::Local(distinct_local_network());
+        let activations = RegtestActivations::Schedule(test_schedule());
         let params = address_encoding_params(&regtest_network_info(), Some(&activations));
         assert_eq!(params.network_type(), NetworkType::Regtest);
 
@@ -317,7 +284,7 @@ mod tests {
 
     #[test]
     fn mainnet_wallet_ignores_regtest_activations() {
-        let activations = RegtestActivations::Local(distinct_local_network());
+        let activations = RegtestActivations::Schedule(test_schedule());
         let params = address_encoding_params(
             &NetworkInfo::for_network(Network::Mainnet),
             Some(&activations),
@@ -327,15 +294,9 @@ mod tests {
 
     #[test]
     fn export_network_populates_regtest_schedule() {
-        let activations = RegtestActivations::Local(distinct_local_network());
+        let activations = RegtestActivations::Schedule(test_schedule());
         let out = export_network(&Network::Regtest(RegtestParams::default()), Some(&activations));
-        match out {
-            Network::Regtest(params) => assert_eq!(
-                params.activations().get(&u32::from(BranchId::Sapling)),
-                Some(&2)
-            ),
-            other => panic!("expected a regtest network, got {other:?}"),
-        }
+        assert_eq!(out, Network::Regtest(test_schedule()));
     }
 
     #[test]
@@ -346,7 +307,7 @@ mod tests {
 
     #[test]
     fn export_network_ignores_activations_for_mainnet() {
-        let activations = RegtestActivations::Local(distinct_local_network());
+        let activations = RegtestActivations::Schedule(test_schedule());
         assert_eq!(
             export_network(&Network::Mainnet, Some(&activations)),
             Network::Mainnet
