@@ -25,17 +25,6 @@ dependencies = [
 
 [[package]]
 name = "aes"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
-dependencies = [
- "cfg-if",
- "cipher 0.4.4",
- "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "aes"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8eb277bec05f56a0e0591f155a484cbd0f4f07ff2905051a48c72f004f7ed58"
@@ -1009,7 +998,7 @@ version = "0.17.0-pre.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bda3cdbc7c0aacfcfaa4d540f572923f7c4bd38098448a567625f83a373114ca"
 dependencies = [
- "aes 0.9.2",
+ "aes",
  "bitvec",
  "blake2b_simd",
  "corez",
@@ -1330,7 +1319,7 @@ version = "0.10.0-pre.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3117b546649dc350affdc2a694daedb52807618dbbc78bc258f07faaaa94df9b"
 dependencies = [
- "aes 0.9.2",
+ "aes",
  "bellman",
  "bitvec",
  "blake2b_simd",
@@ -2003,7 +1992,7 @@ dependencies = [
 name = "zewif-zcashd"
 version = "0.1.0-rc.7"
 dependencies = [
- "aes 0.8.4",
+ "aes",
  "bech32 0.12.0",
  "bitflags",
  "blake2b_simd",
