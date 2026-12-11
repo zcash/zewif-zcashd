@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let export_height = BlockHeight::from_u32(2_400_000);
 
     println!("\n=== ZeWIF migration ===");
-    // A regtest wallet would pass `Some(RegtestActivations::Local(..))` here to
+    // A regtest wallet would pass `Some(RegtestActivations::Schedule(..))` here to
     // record its activation schedule; mainnet/testnet exports pass `None`.
     let zewif = migrate_to_zewif(&wallet, export_height, None)?;
     for w in zewif.wallets() {
