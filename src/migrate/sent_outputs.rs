@@ -47,7 +47,7 @@ pub(crate) fn attach_sent_outputs(
                 continue;
             };
 
-            for (idx, tx_out) in bundle.vout.iter().enumerate() {
+            for (idx, tx_out) in bundle.vout().iter().enumerate() {
                 if tx_out.recipient_address() == Some(target) {
                     let value = Amount::from_u64(tx_out.value().into_u64())?;
                     let recipient = if mapping.unified_address.is_empty() {

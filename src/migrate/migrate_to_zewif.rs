@@ -48,6 +48,7 @@ fn regtest_params_from_local(local: &LocalNetwork) -> RegtestParams {
         (local.nu6_2, BranchId::Nu6_2),
         (local.nu6_3, BranchId::Nu6_3),
         (local.nu7, BranchId::Nu7),
+        (local.nu8, BranchId::Nu8),
     ] {
         if let Some(height) = height {
             activations.insert(u32::from(branch_id), u32::from(height));
@@ -231,6 +232,7 @@ mod tests {
             nu6_2: Some(ConsensusBlockHeight::from_u32(9)),
             nu6_3: Some(ConsensusBlockHeight::from_u32(10)),
             nu7: Some(ConsensusBlockHeight::from_u32(11)),
+            nu8: Some(ConsensusBlockHeight::from_u32(12)),
         }
     }
 
@@ -250,6 +252,7 @@ mod tests {
             params.activations().get(&u32::from(BranchId::Nu6_3)),
             Some(&10)
         );
+        assert_eq!(params.activations().get(&u32::from(BranchId::Nu8)), Some(&12));
     }
 
     #[test]

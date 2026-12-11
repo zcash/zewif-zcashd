@@ -109,6 +109,7 @@ fn migrates_to_a_single_imported_legacy_account() {
         nu6_2: None,
         nu6_3: None,
         nu7: None,
+        nu8: None,
     });
 
     let zewif = migrate_to_zewif(
