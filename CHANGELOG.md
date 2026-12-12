@@ -46,15 +46,17 @@ and this library adheres to Rust's notion of
   `incrementalmerkletree` 0.9, `zcash_encoding` 0.5, `zip32` 0.3, `secp256k1`
   0.33 and `bridgetree` 0.8.
 - MSRV is now 1.89.
-- `regtest_params_from_local` now always includes the NU7 activation height.
+- The regtest activation schedule exported for `RegtestActivations::Local`
+  now includes the NU7 activation height without the
+  `zcash_unstable = "nu7"` configuration flag.
 
 ## [0.1.0-rc.5] - 2026-08-17
 
 ### Fixed
-- `regtest_params_from_local` now includes NU6.3 (Ironwood) in the regtest
-  activation schedule. Previously it mapped only through NU6.2, causing
-  transactions mined under NU6.3 to fail with "Consensus branch ID not known"
-  during wallet import.
+- The regtest activation schedule exported for `RegtestActivations::Local`
+  now includes NU6.3 (Ironwood). Previously the schedule stopped at NU6.2, so
+  wallet import failed with "Consensus branch ID not known" for transactions
+  mined under NU6.3.
 
 ## [0.1.0-rc.4] - 2026-08-13
 
@@ -109,14 +111,14 @@ and this library adheres to Rust's notion of
   supplied activations they are still encoded as for the test network, matching
   the wallet's transparent addresses.
 
-## [0.1.0-rc.3] 2026-07-17
+## [0.1.0-rc.3] - 2026-07-17
 
 ### Changed
 - Updated to `zewif 1.0.0-rc.3` that removes the leading magic bytes in favor
   of self-describing CBOR, with an identifying tag registered via the RFC 8949
   §9.2 process.
 
-## [0.1.0-rc.2] 2026-07-11
+## [0.1.0-rc.2] - 2026-07-11
 
 ### Added
 - Support for decrypting the key material of passphrase-encrypted `zcashd`
@@ -131,7 +133,7 @@ and this library adheres to Rust's notion of
   documents produced against `zewif 1.0.0-rc.1` do not decode with this
   version.
 
-## [0.1.0-rc.1] 2026-07-11
+## [0.1.0-rc.1] - 2026-07-11
 
 Initial release candidate. This provides decoding from the historic zcashd
 wallet.dat file format into the Zcash Wallet Interchange Format. The
