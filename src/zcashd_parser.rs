@@ -545,8 +545,16 @@ impl<'a> ZcashdParser<'a> {
         let mut keys_map = HashMap::new();
         for (key, value) in key_records {
             let pubkey = parse!(buf = &key.data, PubKey, "pubkey")?;
+            // A `CWalletKey`: the serialization version, then the private
+            // key with no checksum after it.
             let mut parser = Parser::new(value.as_data());
-            let privkey = parse!(&mut parser, PrivKey, "privkey")?;
+            let _version = parse!(&mut parser, i32, "wkey version")?;
+            let privkey = PrivKey::parse_unchecksummed(&mut parser, &pubkey)?;
+            // zcashd loads the key with `CKey::Load`, which rejects a
+            // private key that does not derive the record's public key.
+            if !derived_pubkey_matches(&privkey.secp256k1_scalar()?, &pubkey) {
+                return Err(ParseError::from(ParseErrorKind::KeyPairMismatch).into());
+            }
             let time_created = parse!(&mut parser, SecondsSinceEpoch, "time_created")?;
             let time_expires = parse!(&mut parser, SecondsSinceEpoch, "time_expires")?;
             let comment = parse!(&mut parser, String, "comment")?;
@@ -1471,6 +1479,110 @@ mod tests {
             Err(Error::LegacySeedFingerprintMismatch { keyname: "hdseed" })
         ));
     }
+
+    /// A `wkey` record is a serialized `CWalletKey`: a version, the private
+    /// key with no checksum, two timestamps and a comment.
+    #[test]
+    fn wkey_record_exports_both_address_and_spending_key() {
+        use zewif::{BlockHeight, KeyScope, ProtocolAddress, Secrets};
+
+        let scalar = [0x07; 32];
+        let (pubkey, value) = wkey_record(scalar, scalar);
+        let version = pre_v5().version().to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let dump = dump_with_records(vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
+            (make_bdb_key("wkey", &pubkey), value),
+        ]);
+
+        let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+            &dump,
+            ParseOptions::new().fallback_network(Network::Testnet),
+        )
+        .expect("the wallet with a wkey record parses");
+        assert!(unparsed.is_empty());
+        assert_eq!(wallet.keys().keypairs().count(), 0);
+
+        let document = crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None)
+            .expect("the wallet migrates");
+        let [account] = document.wallets()[0].accounts().as_slice() else {
+            panic!("expected only the legacy account");
+        };
+        let [address] = account.addresses() else {
+            panic!("expected one address from the wkey record");
+        };
+        let ProtocolAddress::Transparent(transparent) = address.address() else {
+            panic!("expected a transparent address");
+        };
+        assert_eq!(address.scope(), Some(KeyScope::Foreign));
+        assert!(matches!(
+            transparent.spend_authority(),
+            Some(zewif::transparent::TransparentSpendAuthority::Imported)
+        ));
+        assert_eq!(transparent.pubkey().unwrap().as_slice(), &pubkey[1..]);
+
+        let Some(Secrets::Plain(store)) = document.secrets() else {
+            panic!("expected a secret store");
+        };
+        let [entry] = store.transparent_keys() else {
+            panic!("expected one spending key from the wkey record");
+        };
+        assert_eq!(entry.pubkey().as_slice(), &pubkey[1..]);
+        let wif = bs58::decode(entry.spending_key().encoding())
+            .with_check(Some(0xEF))
+            .into_vec()
+            .expect("valid testnet WIF");
+        assert_eq!(&wif[1..33], &scalar);
+        assert_eq!(&wif[33..], &[0x01], "compressed WIF");
+    }
+
+    /// zcashd rejects a `wkey` whose private key does not derive the public
+    /// key the record is stored under.
+    #[test]
+    fn wkey_record_for_another_public_key_is_rejected() {
+        let (pubkey, value) = wkey_record([0x07u8; 32], [0x08u8; 32]);
+        let dump = dump_with_records(vec![(make_bdb_key("wkey", &pubkey), value)]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(parser.parse_wallet_keys().is_err());
+    }
+
+    /// The key data and value of a `wkey` record that is stored under the
+    /// public key of `pubkey_secret` and holds the private key `stored_secret`.
+    fn wkey_record(pubkey_secret: [u8; 32], stored_secret: [u8; 32]) -> (Vec<u8>, Data) {
+        let pubkey = secp256k1::PublicKey::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes(pubkey_secret).expect("a valid secret key"),
+        )
+        .serialize();
+        let mut key_data = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        key_data.extend_from_slice(&pubkey);
+
+        // A 214-byte SEC1 `ECPrivateKey`, the size zcashd writes for a
+        // compressed key: the header and scalar, then padding that stands in
+        // for the curve parameters and public key.
+        let mut der = vec![0x30, 0x81, 0xD3, 0x02, 0x01, 0x01, 0x04, 0x20];
+        der.extend_from_slice(&stored_secret);
+        der.resize(WKEY_TEST_DER_LEN, 0xAA);
+
+        let mut value = WKEY_TEST_VERSION.to_le_bytes().to_vec();
+        value.push(WKEY_TEST_DER_LEN as u8);
+        value.extend_from_slice(&der);
+        value.extend_from_slice(&0i64.to_le_bytes()); // nTimeCreated
+        value.extend_from_slice(&0i64.to_le_bytes()); // nTimeExpires
+        value.push(0); // an empty comment
+        (key_data, Data::from_slice(&value))
+    }
+
+    /// The length of the DER private key zcashd stores for a compressed key.
+    /// It is below 253, so its length prefix is one byte.
+    const WKEY_TEST_DER_LEN: usize = 214;
+
+    /// A zcashd client version, as the `nVersion` a `CWalletKey` records.
+    const WKEY_TEST_VERSION: i32 = 5_000_050;
 
     /// A client version predating the zcashd 5.0.0 record requirements.
     fn pre_v5() -> ClientVersion {

@@ -65,6 +65,12 @@ impl KeyPair {
     }
 }
 
+/// The checksum zcashd stores after a private key: the double SHA-256 of the
+/// public key followed by the private key's DER encoding.
+pub(super) fn key_pair_checksum(pubkey: &PubKey, der: &Data) -> u256 {
+    hash256(Data::concat(&[pubkey as &dyn AsRef<[u8]>, der]))
+}
+
 /// Wraps a 32-byte secp256k1 scalar in a minimal DER `ECPrivateKey` SEQUENCE
 /// (`30 25 02 01 01 04 20 <scalar>`: version 1 followed by the 32-byte scalar
 /// as an OCTET STRING) — the smallest structure [`PrivKey::secp256k1_scalar`]

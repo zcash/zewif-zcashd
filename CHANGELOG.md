@@ -86,6 +86,15 @@ and this library adheres to Rust's notion of
   secret store) needs it to register the address for watching.
 
 ### Fixed
+- A wallet that holds a legacy `wkey` record now parses. The record was read
+  as a bare private key with a checksum, but zcashd stores a `CWalletKey`
+  there: a version, the private key without a checksum, two timestamps and a
+  comment. Parsing such a wallet failed. A `wkey` whose private key does not
+  derive the public key it is stored under is rejected, as zcashd rejects it.
+- `migrate_to_zewif` now attaches a transparent address for a spendable key
+  that zcashd holds only in a legacy `wkey` record. Its private key was
+  already exported in the secret store, but no account carried its address
+  or public key.
 - The legacy HD seed of an unencrypted wallet is now parsed. The `hdseed`
   record is keyed by the seed's fingerprint, but it was looked up as a
   keyname-only singleton, which never matches; every unencrypted wallet

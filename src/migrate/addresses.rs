@@ -22,7 +22,7 @@ use crate::{
     zcashd_wallet::{
         ReceiverType,
         sprout::SproutPaymentAddress,
-        transparent::{KeyId, KeyPair, WatchScriptKind},
+        transparent::{KeyId, KeyPair, PubKey, WatchScriptKind},
     },
 };
 
@@ -73,25 +73,27 @@ fn attach_transparent_addresses(
     // viewing half, and a viewing-only import (which strips the secret
     // store) needs it to register the address for watching.
     for keypair in wallet.keys().keypairs() {
-        // Validate that the stored bytes are a well-formed secp256k1 point;
-        // the address is derived from the serialization as stored, matching
-        // the key id zcashd computes for it.
-        PublicKey::from_slice(keypair.pubkey().as_slice())
-            .map_err(MigrateError::InvalidPublicKey)?;
-        let addr_str = KeyId::from_pubkey(keypair.pubkey()).to_string(network);
         let (authority, scope, account) = transparent_spend_info(keypair, accounts);
-        let entry = entries.entry(addr_str).or_default();
-        entry.spend_authority.get_or_insert(authority);
-        entry.scope.get_or_insert(scope);
-        entry.account.get_or_insert(account);
-        match zewif::transparent::TransparentPubKey::from_bytes(
-            keypair.pubkey().as_slice().to_vec(),
-        ) {
-            Ok(pubkey) => {
-                entry.pubkey.get_or_insert(pubkey);
-            }
-            Err(e) => eprintln!("warning: transparent public key dropped: {e}"),
-        }
+        record_transparent_key(
+            &mut entries,
+            network,
+            keypair.pubkey(),
+            authority,
+            scope,
+            account,
+        )?;
+    }
+    // Legacy `wkey` records hold spendable keypairs too. They carry no HD
+    // metadata, so each is an imported key.
+    for wallet_key in wallet.wallet_keys().into_iter().flat_map(|k| k.keypairs()) {
+        record_transparent_key(
+            &mut entries,
+            network,
+            wallet_key.pubkey(),
+            TransparentSpendAuthority::Imported,
+            KeyScope::Foreign,
+            accounts.legacy_index,
+        )?;
     }
 
     // Watch-only imports (`importaddress` / `importpubkey`). P2PK entries carry
@@ -177,6 +179,36 @@ fn attach_transparent_addresses(
         accounts.accounts[account].add_address(address);
     }
 
+    Ok(())
+}
+
+/// Records a spendable transparent key under the P2PKH address of its public
+/// key, with that public key, on the account at `account`. An earlier record
+/// for the address keeps its spend authority, scope and account.
+fn record_transparent_key(
+    entries: &mut HashMap<String, TransparentInfo>,
+    network: &Network,
+    pubkey: &PubKey,
+    authority: TransparentSpendAuthority,
+    scope: KeyScope,
+    account: usize,
+) -> Result<(), MigrateError> {
+    // Validate that the stored bytes are a well-formed secp256k1 point;
+    // the address is derived from the serialization as stored, matching
+    // the key id zcashd computes for it.
+    PublicKey::from_slice(pubkey.as_slice()).map_err(MigrateError::InvalidPublicKey)?;
+    let entry = entries
+        .entry(KeyId::from_pubkey(pubkey).to_string(network))
+        .or_default();
+    entry.spend_authority.get_or_insert(authority);
+    entry.scope.get_or_insert(scope);
+    entry.account.get_or_insert(account);
+    match zewif::transparent::TransparentPubKey::from_bytes(pubkey.as_slice().to_vec()) {
+        Ok(pubkey) => {
+            entry.pubkey.get_or_insert(pubkey);
+        }
+        Err(e) => eprintln!("warning: transparent public key dropped: {e}"),
+    }
     Ok(())
 }
 
@@ -342,4 +374,73 @@ pub(crate) fn sprout_address_string(addr: &SproutPaymentAddress, network: &Netwo
     bytes[..32].copy_from_slice(AsRef::<[u8; 32]>::as_ref(&addr.a_pk()));
     bytes[32..].copy_from_slice(AsRef::<[u8; 32]>::as_ref(&addr.pk_enc()));
     ZcashAddress::from_sprout(address_network_from_zewif(network), bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use secp256k1::SecretKey;
+
+    use super::*;
+    use crate::parser::Parse;
+
+    /// Two distinct account indices.
+    const FIRST_ACCOUNT: usize = 1;
+    const SECOND_ACCOUNT: usize = 2;
+
+    /// The compressed public key of `secret`, as zcashd serializes it.
+    fn pubkey(secret: u8) -> PubKey {
+        let key = PublicKey::from_secret_key(
+            &SecretKey::from_secret_bytes([secret; 32]).expect("a valid secret key"),
+        );
+        let mut serialized = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        serialized.extend_from_slice(&key.serialize());
+        PubKey::parse_buf(&serialized, false).expect("a compact-size-prefixed public key")
+    }
+
+    /// A key is recorded under its P2PKH address with its public key and
+    /// account, and a second record for the same address does not replace
+    /// the first.
+    #[test]
+    fn a_transparent_key_is_recorded_once_with_its_pubkey() {
+        let network = Network::Mainnet;
+        let key = pubkey(1);
+        let mut entries = HashMap::new();
+        for (scope, account) in [
+            (KeyScope::External, FIRST_ACCOUNT),
+            (KeyScope::Foreign, SECOND_ACCOUNT),
+        ] {
+            record_transparent_key(
+                &mut entries,
+                &network,
+                &key,
+                TransparentSpendAuthority::Imported,
+                scope,
+                account,
+            )
+            .expect("a valid public key");
+        }
+
+        let recorded: Vec<_> = entries
+            .iter()
+            .map(|(address, info)| {
+                (
+                    address.clone(),
+                    info.spend_authority.clone(),
+                    info.scope,
+                    info.pubkey.as_ref().map(|p| p.as_slice().to_vec()),
+                    info.account,
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [(
+                KeyId::from_pubkey(&key).to_string(&network),
+                Some(TransparentSpendAuthority::Imported),
+                Some(KeyScope::External),
+                Some(key.as_slice().to_vec()),
+                Some(FIRST_ACCOUNT),
+            )]
+        );
+    }
 }
