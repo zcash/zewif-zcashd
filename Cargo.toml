@@ -13,15 +13,15 @@ bitflags = "2"
 thiserror = "2"
 chrono = "0.4.39"
 hex = "0.4.3"
-sha2 = "^0.10.6"
-ripemd = "0.1.3"
+sha2 = "0.11"
+ripemd = "0.2"
 byteorder = "1.5.0"
 
 # Wallet-encryption support: zcashd encrypts key material with AES-256-CBC
 # under a master key derived from the wallet passphrase via an iterated
 # SHA-512 KDF (see `src/zcashd_wallet/crypto.rs`).
-aes = "0.8"
-cbc = "0.1"
+aes = "0.9"
+cbc = "0.2"
 zeroize = "1"
 blake2b_simd = "1"
 
