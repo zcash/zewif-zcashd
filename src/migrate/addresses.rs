@@ -29,9 +29,10 @@ use crate::{
 /// Attach every address recoverable from the wallet to the appropriate
 /// account: unified addresses to their unified account, Sapling addresses to
 /// the account whose Sapling viewing key views them (a legacy Sapling key's
-/// account, or the unified account whose Sapling receiver they are), with
-/// view-only Sapling addresses on the synthesized legacy account, and all
-/// transparent and Sprout addresses to the synthesized legacy account.
+/// account, a view-only Sapling viewing key's account, or the unified account
+/// whose Sapling receiver they are), transparent addresses to the account
+/// that derives their key or else to the synthesized legacy account, and
+/// Sprout addresses to the synthesized legacy account.
 pub(crate) fn attach_addresses(
     wallet: &ZcashdWallet,
     accounts: &mut WalletAccounts,
@@ -244,8 +245,9 @@ fn transparent_spend_info(
 fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
-    // with that key's scope. Addresses of keys without an account (view-only
-    // imports) fall back to the legacy account as foreign material.
+    // with that key's scope. Every stored Sapling key has such an account, so
+    // an address that no account views is not expected; it would fall back to
+    // the legacy account as foreign material.
     let route = |ivk: &zewif::sapling::SaplingIncomingViewingKey| -> (usize, KeyScope) {
         accounts
             .sapling_routes

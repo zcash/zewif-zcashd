@@ -35,6 +35,14 @@ and this library adheres to Rust's notion of
   the Sapling keystore, and the change key of another stored Sapling key.
   Previously legacy Sapling keys traveled only in the secret store, so a
   viewing-only importer had no account under which to represent them.
+- `migrate_to_zewif` now exports each view-only Sapling extended full viewing
+  key (zcashd `z_importviewingkey`) as its own account, with provenance
+  `zcashd_sapling_viewing_key`, key source `Imported` and purpose `ViewOnly`.
+  A viewing key gets no account when the wallet also holds its spending key,
+  when an account already scans with its incoming viewing key, or when it is
+  the internal (change) key of another view-only key. Previously
+  these keys had no account, and their addresses and notes were attached to
+  the synthesized legacy account, which cannot view them.
 - `migrate_to_zewif` now exports a stored UFVK that has no `unifiedaccount`
   record as an account of its own, with provenance `zcashd_orphaned_ufvk` and no
   key source or purpose. zcashd writes the two records separately, so a
@@ -45,10 +53,9 @@ and this library adheres to Rust's notion of
   `unifiedaddrmeta` record; previously they were skipped.
 - `migrate_to_zewif` attaches each Sapling address and received note to the
   account whose Sapling viewing key views it: a legacy Sapling key's account,
-  or the unified account whose Sapling receiver it is, with the matching key
-  scope. Sapling addresses of view-only keys remain on the synthesized legacy
-  account, now with scope `Foreign`. Previously all Sapling addresses and
-  notes were attached to the synthesized legacy account.
+  a view-only Sapling viewing key's account, or the unified account whose
+  Sapling receiver it is, with the matching key scope. Previously all Sapling
+  addresses and notes were attached to the synthesized legacy account.
 - The synthesized legacy account now carries the unified full viewing key
   derived from the post-v4.7.0 mnemonic seed at ZIP 32 account `0x7FFFFFFF`
   (the identifier zcashd reserves for legacy transparent addresses derived

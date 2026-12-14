@@ -29,6 +29,10 @@ pub(crate) const ZCASHD_LEGACY_ACCOUNT: u32 = 0x7FFF_FFFF;
 /// account's `zcashd_legacy`, which identifies that one account.
 const ZCASHD_SAPLING_KEY_PROVENANCE: &str = "zcashd_sapling_key";
 
+/// The provenance of an account built from a Sapling extended full viewing
+/// key that zcashd held without its spending key.
+const ZCASHD_SAPLING_VIEWING_KEY_PROVENANCE: &str = "zcashd_sapling_viewing_key";
+
 /// The provenance of an account built from a stored UFVK that no
 /// `unifiedaccount` record claims. Unlike a `zcashd_mnemonic` account, it
 /// records no derivation.
@@ -40,8 +44,9 @@ pub(crate) struct WalletAccounts {
     /// The accounts, in stable order: one per unified account (ascending
     /// ZIP-32 account index), then one per stored UFVK that no unified
     /// account claims (ascending by UFVK fingerprint), then one per legacy
-    /// Sapling spending key (ascending by viewing-key encoding), followed by
-    /// the synthesized legacy account.
+    /// Sapling spending key and one per view-only Sapling viewing key (each
+    /// ascending by viewing-key encoding), followed by the synthesized legacy
+    /// account.
     pub accounts: Vec<Account>,
     /// Maps each unified account's zcashd UFVK fingerprint to its index in
     /// [`Self::accounts`], used to route unified addresses.
@@ -267,6 +272,44 @@ pub(crate) fn build_accounts(
         accounts.push(account);
     }
 
+    // View-only Sapling keys (`z_importviewingkey`): one account per
+    // extended full viewing key, so that an importer can represent the key.
+    // A viewing key that a stored spending key, an account or another
+    // viewing key already scans with gets none.
+    let view_only_dfvks: Vec<DiversifiableFullViewingKey> = wallet
+        .sapling_extended_full_viewing_keys()
+        .values()
+        .map(|efvk| efvk.to_diversifiable_full_viewing_key())
+        .collect();
+    let scanned_ivks = scanned_sapling_ivks(&covered_ivks, &sapling_dfvks, &view_only_dfvks);
+    let mut view_only_sapling: Vec<(String, DiversifiableFullViewingKey)> = wallet
+        .sapling_extended_full_viewing_keys()
+        .values()
+        .filter_map(|efvk| {
+            let dfvk = efvk.to_diversifiable_full_viewing_key();
+            if scanned_ivks.contains(&sapling_ivk(&dfvk, zip32::Scope::External)) {
+                return None;
+            }
+            let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, efvk);
+            Some((encoding, dfvk))
+        })
+        .collect();
+    view_only_sapling.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (i, (encoding, dfvk)) in view_only_sapling.into_iter().enumerate() {
+        let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
+            zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
+        ));
+        account.set_name(format!("zcashd sapling viewing key {i}"));
+        // zcashd records no derivation for an imported viewing key.
+        account.set_key_source(KeySource::Imported);
+        account.set_provenance(ZCASHD_SAPLING_VIEWING_KEY_PROVENANCE);
+        account.set_purpose(AccountPurpose::ViewOnly);
+
+        let idx = accounts.len();
+        insert_sapling_routes(&mut sapling_routes, idx, &dfvk);
+        accounts.push(account);
+    }
+
     // The synthesized legacy account: a hybrid pool holding transparent,
     // legacy Sapling, and Sprout addresses (zcashd account 0x7FFFFFFF; see
     // `legacy_account_key` above for its derivation).
@@ -380,6 +423,32 @@ fn covered_sapling_ivks<'a>(
         .into_iter()
         .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::Internal));
     account_ivks.chain(change_ivks).collect()
+}
+
+/// Every Sapling incoming viewing key that a stored spending key, an account
+/// or another view-only key scans with: `covered`, the external IVK of each
+/// stored key, and the internal IVK of each view-only key.
+///
+/// A view-only Sapling viewing key whose external IVK is in this set gets no
+/// account of its own. That includes the change key of another view-only
+/// key, which its parent's account already views.
+fn scanned_sapling_ivks(
+    covered: &HashSet<SaplingIncomingViewingKey>,
+    stored_keys: &[DiversifiableFullViewingKey],
+    view_only_keys: &[DiversifiableFullViewingKey],
+) -> HashSet<SaplingIncomingViewingKey> {
+    let stored_ivks = stored_keys
+        .iter()
+        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::External));
+    let view_only_change_ivks = view_only_keys
+        .iter()
+        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::Internal));
+    covered
+        .iter()
+        .copied()
+        .chain(stored_ivks)
+        .chain(view_only_change_ivks)
+        .collect()
 }
 
 /// The entries of `keys` that have no entry in `claims`, in ascending
@@ -686,6 +755,43 @@ mod tests {
         assert_eq!(
             skipped(&account_keys, &stored),
             [true, true, false, true]
+        );
+    }
+
+    /// A viewing key imported on its own gets an account. One whose spending
+    /// key the wallet also holds does not, nor does the viewing key of a
+    /// unified account's Sapling component, of a stored key's change key, or
+    /// of another view-only key's change key.
+    #[test]
+    fn only_viewing_keys_nothing_else_scans_with_get_an_account() {
+        let unified = sapling_extsk([0xCD; 32]);
+        let standalone = sapling_extsk([0xEF; 32]);
+        let standalone_change = standalone.derive_internal().expect("derives");
+        let view_only = sapling_extsk([0xAB; 32]);
+        let view_only_change = view_only.derive_internal().expect("derives");
+
+        let stored = [sapling_key_dfvk(&standalone)];
+        let scanned = scanned_sapling_ivks(
+            &covered_sapling_ivks(&[sapling_key_dfvk(&unified)], &stored),
+            &stored,
+            &[&view_only, &view_only_change].map(sapling_key_dfvk),
+        );
+
+        assert_eq!(
+            [
+                &unified,
+                &standalone,
+                &standalone_change,
+                &view_only,
+                &view_only_change
+            ]
+            .map(|key| {
+                scanned.contains(&sapling_ivk(
+                    &sapling_key_dfvk(key),
+                    zip32::Scope::External,
+                ))
+            }),
+            [true, true, true, false, true]
         );
     }
 
