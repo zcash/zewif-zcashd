@@ -15,7 +15,7 @@
 //! is wiped from memory when dropped.
 
 use aes::Aes256;
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use secrecy::{ExposeSecret, SecretVec};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
@@ -177,7 +177,7 @@ fn aes256_cbc_decrypt(
     let mut buf = Zeroizing::new(ciphertext.to_vec());
     let plaintext_len = Aes256CbcDec::new_from_slices(key, iv)
         .map_err(|_| DecryptionError::Decrypt)?
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| DecryptionError::Decrypt)?
         .len();
     buf.truncate(plaintext_len);
