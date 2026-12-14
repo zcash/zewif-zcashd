@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] - 2026-12-14
+
 ### Changed
 - Migrated to the final releases of the librustzcash NU8 crates:
   `zcash_address` 0.15, `zcash_keys` 0.18, `zcash_primitives` 0.32,
