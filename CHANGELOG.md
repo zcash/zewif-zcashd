@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- Migrated to the final releases of the librustzcash NU8 crates:
+  `zcash_address` 0.15, `zcash_keys` 0.18, `zcash_primitives` 0.32,
+  `zcash_protocol` 0.12 and `zcash_transparent` 0.13, together with
+  `zcash_encoding` 0.6, `orchard` 0.17 and `sapling-crypto` 0.10. These
+  requirements are no longer exact, so a compatible patch release of any of
+  them can be used without a new release of this crate.
+
 ## [0.1.0-rc.7] - 2026-12-11
 
 ### Changed
