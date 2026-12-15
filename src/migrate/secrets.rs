@@ -33,22 +33,12 @@ pub(crate) fn derive_legacy_mnemonic_seed(seed: &LegacySeed) -> Result<MnemonicS
     ))?)
 }
 
-/// The mnemonic seed from which zcashd derives its post-v4.7.0 accounts,
-/// where recoverable: the wallet's own recorded mnemonic, or — for a
-/// pre-mnemonic wallet with a legacy HD seed — the mnemonic zcashd's own
-/// upgrade would derive from that seed. `None` when the wallet carries no
-/// seed material at all, or when its mnemonic is unreadable (an encrypted
-/// record that was skipped) and is not the one derived from its legacy seed.
-///
-/// A migration calls this once and passes the result to both account and
-/// secret-store construction, so the two agree and the BIP-39 seed is
-/// derived once.
-pub(crate) fn account_mnemonic_seed(
+/// When no recorded mnemonic is available, recover the mnemonic zcashd's
+/// upgrade derives from the legacy HD seed, if present and consistent with
+/// the fingerprints stored in the wallet.
+pub(crate) fn fallback_mnemonic_seed(
     wallet: &ZcashdWallet,
 ) -> Result<Option<MnemonicSeed>, MigrateError> {
-    if let Some(recorded) = wallet.mnemonic_seed()? {
-        return Ok(Some(recorded));
-    }
     let Some(legacy_seed) = wallet.legacy_hd_seed() else {
         return Ok(None);
     };
@@ -88,7 +78,7 @@ pub(crate) fn legacy_seed_fingerprint(wallet: &ZcashdWallet) -> Result<Option<Se
 ///
 /// Returns `None` when no secret material is present (a viewing-only export).
 ///
-/// `mnemonic_seed` is the result of [`account_mnemonic_seed`] for `wallet`.
+/// `mnemonic_seed` is the recorded or recovered seed used to build the accounts.
 pub(crate) fn build_secret_store(
     wallet: &ZcashdWallet,
     mnemonic_seed: Option<&MnemonicSeed>,

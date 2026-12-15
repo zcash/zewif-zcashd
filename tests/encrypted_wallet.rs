@@ -299,10 +299,12 @@ fn skip_and_decrypt_recover_the_same_sapling_addresses() {
         "the fixture's key metadata names the mnemonic seed"
     );
 
-    for (mnemonic_derived, recorded_address) in [
-        (false, Some(other_address)),
-        (true, Some(other_address)),
-        (true, None),
+    for (mnemonic_derived, recorded_address, has_hd_chain) in [
+        (false, Some(other_address), true),
+        (true, Some(other_address), true),
+        (true, None, true),
+        // The verified mnemonic supplies the fingerprint without the chain.
+        (true, None, false),
     ] {
         // Remove the recorded default address, optionally keeping a different
         // address for the same key. Use metadata without a seed for the legacy case.
@@ -311,7 +313,7 @@ fn skip_and_decrypt_recover_the_same_sapling_addresses() {
             data_records: Default::default(),
         };
         for (key, value) in fixture.records() {
-            if key.keyname == "sapzaddr" {
+            if key.keyname == "sapzaddr" || (!has_hd_chain && key.keyname == "mnemonichdchain") {
                 continue;
             }
             let mut raw_key = Vec::new();
@@ -368,7 +370,8 @@ fn skip_and_decrypt_recover_the_same_sapling_addresses() {
             assert_eq!(
                 addresses,
                 expected,
-                "mnemonic-derived key: {mnemonic_derived}, recorded address: {}",
+                "mnemonic-derived key: {mnemonic_derived}, recorded address: {}, \
+                 mnemonic HD chain: {has_hd_chain}",
                 recorded_address.is_some()
             );
         }

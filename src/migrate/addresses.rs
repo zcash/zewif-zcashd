@@ -7,7 +7,7 @@ use zcash_protocol::consensus;
 use zip32::DiversifierIndex;
 
 use zewif::{
-    Address, KeyScope, Network, ProtocolAddress, Script, UnifiedAddress,
+    Address, KeyScope, Network, ProtocolAddress, Script, SeedFingerprint, UnifiedAddress,
     transparent::TransparentSpendAuthority,
 };
 
@@ -20,7 +20,7 @@ use crate::{
         primitives::address_network_from_zewif,
     },
     zcashd_wallet::{
-        ReceiverType,
+        ReceiverType, encode_seed_fingerprint,
         sprout::SproutPaymentAddress,
         transparent::{KeyId, KeyPair, PubKey, WatchScriptKind},
     },
@@ -37,9 +37,10 @@ pub(crate) fn attach_addresses(
     wallet: &ZcashdWallet,
     accounts: &mut WalletAccounts,
     params: &impl consensus::Parameters,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
 ) -> Result<(), MigrateError> {
     attach_transparent_addresses(wallet, accounts)?;
-    attach_sapling_addresses(wallet, accounts)?;
+    attach_sapling_addresses(wallet, accounts, mnemonic_fingerprint)?;
     attach_sprout_addresses(wallet, accounts);
     attach_unified_addresses(wallet, accounts, params)?;
     Ok(())
@@ -247,18 +248,20 @@ fn transparent_spend_info(
 ///
 /// This follows the load-time code in zcashd that writes the missing
 /// records, which passes over a key whose metadata names the mnemonic seed.
-/// `mnemonic_fingerprint` is the `mnemonichdchain` fingerprint, standing in
-/// for the seed zcashd holds in memory.
+/// `mnemonic_fingerprint` identifies the mnemonic seed recorded in the wallet.
 fn default_address_was_unpersisted(
     key_seed_fingerprint: Option<&[u8; 32]>,
-    mnemonic_fingerprint: Option<&[u8; 32]>,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
 ) -> bool {
-    mnemonic_fingerprint.is_none_or(|fingerprint| key_seed_fingerprint != Some(fingerprint))
+    mnemonic_fingerprint.is_none_or(|fingerprint| {
+        key_seed_fingerprint.map(encode_seed_fingerprint).as_ref() != Some(fingerprint)
+    })
 }
 
 fn attach_sapling_addresses(
     wallet: &ZcashdWallet,
     accounts: &mut WalletAccounts,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
 ) -> Result<(), MigrateError> {
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
@@ -316,7 +319,6 @@ fn attach_sapling_addresses(
     // A skipped csapzkey still has its viewing key and metadata, so apply the
     // same rule. For a standalone sapextfvk, recover the default only if no
     // recorded address uses its IVK.
-    let mnemonic_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
     for (ivk, dfvk, metadata) in spending_keys.chain(viewing_keys) {
         let recover = match metadata {
             Some(metadata) => {
@@ -451,12 +453,13 @@ mod tests {
     fn only_a_mnemonic_derived_key_has_its_default_address_persisted() {
         let mnemonic = [0x11u8; 32];
         let legacy = [0x22u8; 32];
+        let fingerprint = encode_seed_fingerprint(&mnemonic);
 
         assert_eq!(
             [
-                default_address_was_unpersisted(Some(&mnemonic), Some(&mnemonic)),
-                default_address_was_unpersisted(Some(&legacy), Some(&mnemonic)),
-                default_address_was_unpersisted(None, Some(&mnemonic)),
+                default_address_was_unpersisted(Some(&mnemonic), Some(&fingerprint)),
+                default_address_was_unpersisted(Some(&legacy), Some(&fingerprint)),
+                default_address_was_unpersisted(None, Some(&fingerprint)),
                 default_address_was_unpersisted(Some(&legacy), None),
                 default_address_was_unpersisted(None, None),
             ],

@@ -2,14 +2,17 @@ use zcash_protocol::consensus::{self, NetworkType, NetworkUpgrade, Parameters};
 use zewif::{BlockHash, BlockHeight, Network, RegtestParams, Secrets, Zewif, ZewifWallet};
 
 use crate::migrate::MigrateError;
-use crate::{ZcashdWallet, zcashd_wallet::NetworkInfo};
+use crate::{
+    ZcashdWallet,
+    zcashd_wallet::{NetworkInfo, encode_seed_fingerprint},
+};
 
 use super::{
     attach_received_outputs, attach_sent_outputs, build_accounts, build_address_book,
     build_secret_store, convert_transactions,
     accounts::WalletAccounts,
     addresses::attach_addresses,
-    secrets::account_mnemonic_seed,
+    secrets::fallback_mnemonic_seed,
     transactions::collect_tx_heights,
 };
 
@@ -129,9 +132,24 @@ pub fn migrate_to_zewif(
     let transactions = convert_transactions(wallet)?;
 
     // Accounts, addresses, received and sent outputs.
-    let mnemonic_seed = account_mnemonic_seed(wallet)?;
+    let recorded_mnemonic = wallet.mnemonic_seed()?;
+    // Address backfill mirrors zcashd's original mnemonic, if one is known.
+    // A synthesized mnemonic alone does not show that a wallet had one.
+    let mnemonic_fingerprint = recorded_mnemonic
+        .as_ref()
+        .map(|seed| seed.fingerprint().clone())
+        .or_else(|| {
+            wallet
+                .mnemonic_hd_chain()
+                .map(|chain| encode_seed_fingerprint(chain.seed_fp()))
+        })
+        .or_else(|| wallet.skipped_mnemonic_fingerprint().cloned());
+    let mnemonic_seed = match recorded_mnemonic {
+        Some(seed) => Some(seed),
+        None => fallback_mnemonic_seed(wallet)?,
+    };
     let mut accounts = build_accounts(wallet, &params, mnemonic_seed.as_ref())?;
-    attach_addresses(wallet, &mut accounts, &params)?;
+    attach_addresses(wallet, &mut accounts, &params, mnemonic_fingerprint.as_ref())?;
     attach_received_outputs(wallet, &mut accounts)?;
     attach_sent_outputs(wallet, &mut accounts)?;
     set_account_birthdays(wallet, &mut accounts);

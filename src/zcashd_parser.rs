@@ -2114,7 +2114,7 @@ mod tests {
 
     #[test]
     fn legacy_seed_fallback_checks_both_mnemonic_record_fingerprints() {
-        use zewif::{AccountViewingKey, BlockHeight, Secrets, SeedMaterial};
+        use zewif::{AccountViewingKey, BlockHeight, ProtocolAddress, Secrets, SeedMaterial};
 
         let legacy_seed = [0xA5; 32];
         let fingerprint = |seed: &[u8]| {
@@ -2126,6 +2126,20 @@ mod tests {
         let spanish = bip0039::Mnemonic::<bip0039::Spanish>::from_entropy(legacy_seed).unwrap();
         let matching = fingerprint(&english.to_seed(""));
         let other = fingerprint(&spanish.to_seed(""));
+
+        let spending_key = UnifiedSpendingKey::from_seed(
+            &TestNetwork,
+            &english.to_seed(""),
+            ::zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let spending_key = spending_key.sapling().unwrap();
+        let dfvk = spending_key.to_diversifiable_full_viewing_key();
+        let ivk = dfvk.to_ivk(::zip32::Scope::External).to_repr();
+        let mut sapling_metadata = 10i32.to_le_bytes().to_vec();
+        sapling_metadata.extend_from_slice(&0i64.to_le_bytes());
+        zcash_encoding::Vector::write_bytes(&mut sapling_metadata, b"m/32'/1'/0'").unwrap();
+        sapling_metadata.extend_from_slice(&matching);
 
         let version = 4_070_050u32.to_le_bytes();
         let mut bestblock = version.to_vec();
@@ -2147,15 +2161,25 @@ mod tests {
                 make_bdb_key("hdseed", &fingerprint(&legacy_seed)),
                 Data::from_slice(&hdseed),
             ),
+            (
+                make_bdb_key("sapzkey", &ivk),
+                Data::from_slice(&spending_key.to_bytes()),
+            ),
+            (
+                make_bdb_key("sapzkeymeta", &ivk),
+                Data::from_slice(&sapling_metadata),
+            ),
         ];
 
-        for (encrypted, chain, expect_mnemonic) in [
-            (None, None, true),
-            (Some(matching), None, true),
-            (Some(other), None, false),
-            (Some(other), Some(matching), false),
-            (Some(matching), Some(other), false),
-            (Some(matching), Some(matching), true),
+        for (encrypted, chain, expect_mnemonic, expect_default_address) in [
+            // A synthesized mnemonic is not evidence of a recorded one.
+            (None, None, true, true),
+            (None, Some(matching), true, false),
+            (Some(matching), None, true, false),
+            (Some(other), None, false, true),
+            (Some(other), Some(matching), false, false),
+            (Some(matching), Some(other), false, true),
+            (Some(matching), Some(matching), true, false),
         ] {
             let mut records = wallet_records.clone();
             if let Some(encrypted) = encrypted {
@@ -2185,7 +2209,8 @@ mod tests {
             assert!(wallet.mnemonic_seed().unwrap().is_none());
 
             let document = crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).unwrap();
-            let legacy = &document.wallets()[0].accounts()[0];
+            let accounts = document.wallets()[0].accounts();
+            let legacy = accounts.last().unwrap();
             assert_eq!(
                 matches!(legacy.viewing_key(), AccountViewingKey::Ufvk(_)),
                 expect_mnemonic
@@ -2201,6 +2226,12 @@ mod tests {
                     matches!(entry.material(), SeedMaterial::Bip39Mnemonic(_))
                 }),
                 expect_mnemonic
+            );
+            assert_eq!(
+                accounts.iter().flat_map(|account| account.addresses()).any(
+                    |address| matches!(address.address(), ProtocolAddress::Sapling(_))
+                ),
+                expect_default_address,
             );
         }
     }
