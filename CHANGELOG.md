@@ -116,6 +116,10 @@ and this library adheres to Rust's notion of
   an encrypted wallet and name the same seed.
 
 ### Fixed
+- With `EncryptedKeyPolicy::Reject` or `Decrypt`, an encrypted seed record
+  without a master key returns `Error::EncryptedWalletRequiresPassphrase`
+  even when a matching plaintext seed record is present. `Skip` still
+  recovers the plaintext seed.
 - `EncryptedKeyPolicy::Skip` requires the matching `sapzkeymeta` record for each
   `csapzkey`, just as decryption does. Unmatched metadata is reported as
   unparsed.

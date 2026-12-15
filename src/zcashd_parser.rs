@@ -850,8 +850,8 @@ impl<'a> ZcashdParser<'a> {
         //
         // A wallet may hold both an `hdseed` and a `chdseed` record: zcashd
         // up to v4.6 wrote `chdseed` on encryption without erasing `hdseed`.
-        // The plaintext record is used, and the encrypted one must be the
-        // same seed.
+        // The plaintext record is used. The encrypted one must name the same
+        // seed and is decrypted unless the caller chose Skip.
         if self.dump.has_keys_for_keyname("hdseed") {
             let (key, value) = self
                 .dump
@@ -881,6 +881,8 @@ impl<'a> ZcashdParser<'a> {
                         encrypted_key.data.as_slice(),
                         "chdseed",
                     )?;
+                } else if !self.skip_encrypted() {
+                    return Err(Error::EncryptedWalletRequiresPassphrase);
                 }
                 self.mark_key_parsed(&encrypted_key);
             }
@@ -937,15 +939,14 @@ impl<'a> ZcashdParser<'a> {
             });
         }
         let Some(master_key) = master_key else {
-            if let Some(seed) = seed {
-                self.mark_key_parsed(&key);
-                return Ok(Some(WalletMnemonic::Seed(seed)));
-            }
             if !self.skip_encrypted() {
                 return Err(Error::EncryptedWalletRequiresPassphrase);
             }
             self.mark_key_parsed(&key);
-            return Ok(Some(WalletMnemonic::Skipped(fingerprint)));
+            return Ok(Some(seed.map_or(
+                WalletMnemonic::Skipped(fingerprint),
+                WalletMnemonic::Seed,
+            )));
         };
 
         // The first 16 bytes of the record key supply the AES IV. The
@@ -1164,10 +1165,9 @@ impl<'a> ZcashdParser<'a> {
     /// - `Reject`: fail — the wallet is encrypted but decryption was not asked for.
     /// - `Skip`: return `None`; the encrypted records are skipped downstream.
     ///
-    /// Returns `None` for an unencrypted wallet regardless of policy.
+    /// Returns `None` if there is no `mkey` record, regardless of policy.
     fn derive_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
         if !self.dump.has_keys_for_keyname("mkey") {
-            // Unencrypted wallet (a passphrase, if supplied, is simply unused).
             return Ok(None);
         }
 
@@ -1766,10 +1766,10 @@ mod tests {
     }
 
     /// zcashd up to v4.6 leaves the `hdseed` record in place when it writes
-    /// `chdseed`, so a wallet with both under one fingerprint is accepted,
-    /// without a passphrase, and yields the plaintext seed.
+    /// `chdseed`. Without a master key, only Skip can recover the plaintext
+    /// seed from a matching pair.
     #[test]
-    fn hdseed_alongside_chdseed_yields_the_plaintext_seed() {
+    fn hdseed_alongside_chdseed_without_master_key_requires_skip() {
         let seed = [0xA5u8; 32];
         let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
             .expect("a valid seed length")
@@ -1787,7 +1787,22 @@ mod tests {
             ),
         ]);
 
-        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        for policy in [
+            EncryptedKeyPolicy::Reject,
+            EncryptedKeyPolicy::Decrypt(SecretVec::new(b"passphrase".to_vec())),
+        ] {
+            let parser = ZcashdParser::new(&dump, ParseOptions::new().encrypted_key_policy(policy));
+            let master_key = parser.derive_master_key().expect("no mkey record");
+            assert!(matches!(
+                parser.parse_hdseed(master_key.as_deref()),
+                Err(Error::EncryptedWalletRequiresPassphrase)
+            ));
+        }
+
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
         let parsed = parser.parse_hdseed(None).expect("parses");
         assert_eq!(parsed.map(|s| s.as_slice().to_vec()), Some(seed.to_vec()));
         assert!(
@@ -2000,9 +2015,9 @@ mod tests {
     }
 
     /// zcashd leaves the `mnemonicphrase` record in place when it writes
-    /// `cmnemonicphrase`. A wallet with both under one fingerprint yields the
-    /// plaintext phrase without a passphrase; under different fingerprints
-    /// the two name different seeds, which zcashd never writes.
+    /// `cmnemonicphrase`. Without a master key, only Skip can recover the
+    /// plaintext phrase from a matching pair. Different fingerprints
+    /// indicate inconsistent seeds.
     #[test]
     fn mnemonicphrase_alongside_cmnemonicphrase_must_name_the_same_seed() {
         let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_entropy(vec![0u8; 32])
@@ -2018,13 +2033,28 @@ mod tests {
                     make_bdb_key("mnemonicphrase", &fingerprint),
                     Data::from_slice(&value),
                 ),
-                // Never decrypted: no passphrase is supplied.
-                (make_bdb_key("cmnemonicphrase", key), Data::from_slice(&value)),
+                // The encrypted value is unused without a master key.
+                (
+                    make_bdb_key("cmnemonicphrase", key),
+                    Data::from_slice(&value),
+                ),
             ])
         };
         let skip = || ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip);
 
         let dump = dump_with_encrypted_keyed_by(&fingerprint);
+        for policy in [
+            EncryptedKeyPolicy::Reject,
+            EncryptedKeyPolicy::Decrypt(SecretVec::new(b"passphrase".to_vec())),
+        ] {
+            let parser = ZcashdParser::new(&dump, ParseOptions::new().encrypted_key_policy(policy));
+            let master_key = parser.derive_master_key().expect("no mkey record");
+            assert!(matches!(
+                parser.parse_mnemonic_phrase(master_key.as_deref()),
+                Err(Error::EncryptedWalletRequiresPassphrase)
+            ));
+        }
+
         let parser = ZcashdParser::new(&dump, skip());
         assert!(matches!(
             parser.parse_mnemonic_phrase(None),
