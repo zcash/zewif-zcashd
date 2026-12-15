@@ -15,6 +15,9 @@ and this library adheres to Rust's notion of
   record stores a different fingerprint.
 - `Error::InvalidMnemonic`, which parsing returns when a plaintext or
   decrypted mnemonic phrase is invalid in its recorded language.
+- `Error::SaplingViewingKeyMismatch`, which parsing returns when the
+  plaintext viewing key of a `csapzkey` record does not derive the incoming
+  viewing key the record is stored under.
 - `Error::MnemonicFingerprintMismatch`, which parsing returns when a
   `mnemonicphrase` or `cmnemonicphrase` record is not keyed by the
   fingerprint of the seed its phrase derives. zcashd rejects such a record
@@ -97,6 +100,11 @@ and this library adheres to Rust's notion of
   holds them, not only for watch-only imports. The public key is the
   transparent key's viewing half; a viewing-only import (which strips the
   secret store) needs it to register the address for watching.
+- `ZcashdWallet::sapling_extended_full_viewing_keys` now includes the
+  plaintext viewing key of each `csapzkey` record when the encrypted spending
+  keys are skipped. Such a key that conflicts with a `sapextfvk` record under
+  the same incoming viewing key is rejected with
+  `Error::DuplicateSaplingExtFvk`.
 - A wallet whose `mnemonicphrase` and `cmnemonicphrase` records are keyed by
   different fingerprints is rejected with `Error::InconsistentKeyEncryption`.
   zcashd keeps the plaintext record when it encrypts, so both are present in
