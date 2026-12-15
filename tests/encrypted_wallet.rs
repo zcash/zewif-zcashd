@@ -16,9 +16,14 @@
 mod common;
 
 use common::require_fixture_dump;
-use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, KeySource, ProtocolAddress};
+use zcash_address::{ToAddress, ZcashAddress};
+use zcash_protocol::consensus::NetworkType;
+use zewif::{
+    AccountPurpose, AccountViewingKey, BlockHeight, Data, KeyScope, KeySource, ProtocolAddress,
+};
 use zewif_zcashd::{
-    EncryptedKeyPolicy, Error, SecretVec, ZcashdDump, ZcashdParser, ZcashdWallet, migrate_to_zewif,
+    BDBDump, EncryptedKeyPolicy, Error, SecretVec, ZcashdDump, ZcashdParser, ZcashdWallet,
+    migrate_to_zewif,
 };
 
 const ENCRYPTED_FIXTURE: &str = "encrypted-regtest-wallet.dat";
@@ -247,6 +252,89 @@ fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
         };
         assert!(store.sapling_keys().is_empty());
         assert!(store.transparent_keys().is_empty());
+    }
+}
+
+#[test]
+fn skip_and_decrypt_recover_the_same_sapling_addresses() {
+    let fixture = require_fixture_dump!(ENCRYPTED_FIXTURE);
+    let decrypted = parse_encrypted(fixture, decrypt_with(PASSPHRASE)).expect("decrypts");
+    let key = decrypted.sapling_keys().keypairs().next().unwrap();
+    let dfvk = key.extsk().to_diversifiable_full_viewing_key();
+    let (mut index, default_address) = dfvk.default_address();
+    index.increment().unwrap();
+    let (_, other_address) = dfvk.find_address(index).unwrap();
+    let encode = |address: sapling::PaymentAddress| {
+        ZcashAddress::from_sapling(NetworkType::Regtest, address.to_bytes()).to_string()
+    };
+
+    assert_eq!(
+        key.metadata().seed_fp(),
+        Some(decrypted.mnemonic_hd_chain().unwrap().seed_fp()),
+        "the fixture's key metadata names the mnemonic seed"
+    );
+
+    for (mnemonic_derived, recorded_address) in [
+        (false, Some(other_address)),
+        (true, Some(other_address)),
+        (true, None),
+    ] {
+        // Remove the recorded default address, optionally keeping a different
+        // address for the same key. Use metadata without a seed for the legacy case.
+        let mut bdb = BDBDump {
+            header_records: Default::default(),
+            data_records: Default::default(),
+        };
+        for (key, value) in fixture.records() {
+            if key.keyname == "sapzaddr" {
+                continue;
+            }
+            let mut raw_key = Vec::new();
+            zcash_encoding::Vector::write_bytes(&mut raw_key, key.keyname.as_bytes()).unwrap();
+            raw_key.extend_from_slice(key.data.as_slice());
+            let value = if key.keyname == "sapzkeymeta" && !mnemonic_derived {
+                Data::from_slice(&[0; 12]) // Version and creation time only.
+            } else {
+                value.as_data().clone()
+            };
+            bdb.data_records.insert(Data::from_slice(&raw_key), value);
+        }
+        if let Some(address) = recorded_address {
+            let mut address_key = b"\x08sapzaddr".to_vec();
+            address_key.extend_from_slice(&address.to_bytes());
+            bdb.data_records.insert(
+                Data::from_slice(&address_key),
+                Data::from_slice(key.ivk().as_bytes()),
+            );
+        }
+        let dump = ZcashdDump::from_bdb_dump(&bdb, true).expect("collects wallet records");
+
+        let mut expected: Vec<_> = recorded_address.map(encode).into_iter().collect();
+        if !mnemonic_derived {
+            expected.push(encode(default_address));
+            expected.sort();
+        }
+        for policy in [EncryptedKeyPolicy::Skip, decrypt_with(PASSPHRASE)] {
+            let wallet = parse_encrypted(&dump, policy).expect("parses");
+            let document =
+                migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).expect("migrates");
+            let mut addresses: Vec<_> = document.wallets()[0]
+                .accounts()
+                .iter()
+                .flat_map(|account| account.addresses())
+                .filter_map(|address| match address.address() {
+                    ProtocolAddress::Sapling(sapling) => Some(sapling.address().to_string()),
+                    _ => None,
+                })
+                .collect();
+            addresses.sort();
+            assert_eq!(
+                addresses,
+                expected,
+                "mnemonic-derived key: {mnemonic_derived}, recorded address: {}",
+                recorded_address.is_some()
+            );
+        }
     }
 }
 

@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use sapling::zip32::DiversifiableFullViewingKey;
 use secp256k1::PublicKey;
 use zcash_address::{ToAddress, ZcashAddress};
 use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
@@ -257,7 +256,10 @@ fn default_address_was_unpersisted(
     mnemonic_fingerprint.is_none_or(|fingerprint| key_seed_fingerprint != Some(fingerprint))
 }
 
-fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {
+fn attach_sapling_addresses(
+    wallet: &ZcashdWallet,
+    accounts: &mut WalletAccounts,
+) -> Result<(), MigrateError> {
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
     // with that key's scope. An address that no account views falls back to
@@ -290,43 +292,58 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
         emitted.insert(*ivk);
     }
 
-    let default_address = |dfvk: &DiversifiableFullViewingKey| -> String {
-        let (_j, payment_address) = dfvk.default_address();
-        ZcashAddress::from_sapling(
+    let spending_keys = wallet.sapling_keys().keypairs().map(|key| {
+        let dfvk = key.extsk().to_diversifiable_full_viewing_key();
+        (
+            sapling_ivk(&dfvk, zip32::Scope::External),
+            dfvk,
+            Some(key.metadata()),
+        )
+    });
+    let viewing_keys = wallet
+        .sapling_extended_full_viewing_keys()
+        .iter()
+        .filter(|(ivk, _)| wallet.sapling_keys().get(ivk).is_none())
+        .map(|(ivk, extfvk)| {
+            (
+                *ivk,
+                extfvk.to_diversifiable_full_viewing_key(),
+                wallet.skipped_sapling_key_metadata().get(ivk),
+            )
+        });
+
+    // zcashd backfills missing default addresses for legacy spending keys.
+    // A skipped csapzkey still has its viewing key and metadata, so apply the
+    // same rule. For a standalone sapextfvk, recover the default only if no
+    // recorded address uses its IVK.
+    let mnemonic_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
+    for (ivk, dfvk, metadata) in spending_keys.chain(viewing_keys) {
+        let recover = match metadata {
+            Some(metadata) => {
+                default_address_was_unpersisted(metadata.seed_fp(), mnemonic_fingerprint)
+            }
+            None => !emitted.contains(&ivk),
+        };
+        if !recover {
+            continue;
+        }
+        let (_, payment_address) = dfvk.default_address();
+        let addr_str = ZcashAddress::from_sapling(
             address_network_from_zewif(network),
             payment_address.to_bytes(),
         )
-        .to_string()
-    };
-
-    // zcashd before v4.7.0 did not persist a spending key's default address;
-    // later versions write the `sapzaddr` record when they load the wallet.
-    // Recover it for a wallet they have not loaded.
-    let mnemonic_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
-    for key in wallet.sapling_keys().keypairs() {
-        if !default_address_was_unpersisted(key.metadata().seed_fp(), mnemonic_fingerprint) {
-            continue;
-        }
-        let dfvk = key.extsk().to_diversifiable_full_viewing_key();
-        let addr_str = default_address(&dfvk);
+        .to_string();
         if !recorded.insert(addr_str.clone()) {
             continue;
         }
-        let ivk = sapling_ivk(&dfvk, zip32::Scope::External);
         let (target, scope) = route(&ivk);
-        collected.push((addr_str.clone(), zewif::sapling::Address::new(addr_str), scope, target));
+        collected.push((
+            addr_str.clone(),
+            zewif::sapling::Address::new(addr_str),
+            scope,
+            target,
+        ));
         emitted.insert(ivk);
-    }
-
-    // Recover the canonical default address for a view-only key without a
-    // companion `sapzaddr`.
-    for (ivk, extfvk) in wallet.sapling_extended_full_viewing_keys() {
-        if !emitted.insert(*ivk) {
-            continue;
-        }
-        let addr_str = default_address(&extfvk.to_diversifiable_full_viewing_key());
-        let (target, scope) = route(ivk);
-        collected.push((addr_str.clone(), zewif::sapling::Address::new(addr_str), scope, target));
     }
 
     collected.sort_by(|(a, _, _, _), (b, _, _, _)| a.cmp(b));

@@ -127,10 +127,10 @@ and this library adheres to Rust's notion of
   that zcashd holds only in a legacy `wkey` record. Its private key was
   already exported in the secret store, but no account carried its address
   or public key.
-- `migrate_to_zewif` now exports the default address of a Sapling spending
-  key that has no `sapzaddr` record. zcashd before v4.7.0 did not write that
-  record, and later versions add it when they load the wallet, so a wallet
-  last opened by an earlier version exported such a key with no address.
+- `migrate_to_zewif` recovers the missing default address of a Sapling
+  spending key from legacy zcashd, even if another address for the same key
+  is recorded. This also applies under `EncryptedKeyPolicy::Skip`, using
+  the plaintext viewing key and metadata from the wallet.
 - The legacy HD seed of an unencrypted wallet is now parsed. The `hdseed`
   record is keyed by the seed's fingerprint, but it was looked up as a
   keyname-only singleton, which never matches; every unencrypted wallet
