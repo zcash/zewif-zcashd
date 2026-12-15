@@ -36,7 +36,8 @@ pub(crate) fn derive_legacy_mnemonic_seed(seed: &LegacySeed) -> Result<MnemonicS
 /// where recoverable: the wallet's own recorded mnemonic, or — for a
 /// pre-mnemonic wallet with a legacy HD seed — the mnemonic zcashd's own
 /// upgrade would derive from that seed. `None` when the wallet carries no
-/// seed material at all.
+/// seed material at all, or when its mnemonic is unreadable (an encrypted
+/// record that was skipped) and is not the one derived from its legacy seed.
 ///
 /// A migration calls this once and passes the result to both account and
 /// secret-store construction, so the two agree and the BIP-39 seed is
@@ -47,10 +48,23 @@ pub(crate) fn account_mnemonic_seed(
     if let Some(recorded) = wallet.mnemonic_seed()? {
         return Ok(Some(recorded));
     }
-    wallet
-        .legacy_hd_seed()
-        .map(derive_legacy_mnemonic_seed)
-        .transpose()
+    let Some(legacy_seed) = wallet.legacy_hd_seed() else {
+        return Ok(None);
+    };
+    let derived = derive_legacy_mnemonic_seed(legacy_seed)?;
+    let hd_chain_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
+    Ok(names_the_wallet_seed(&derived, hd_chain_fingerprint).then_some(derived))
+}
+
+/// Whether `derived`, the mnemonic seed derived from a wallet's legacy HD
+/// seed, is the seed its `mnemonichdchain` record names, if it has one.
+///
+/// zcashd's upgrade derives the mnemonic in the language it was configured
+/// with, and [`derive_legacy_mnemonic_seed`] in English, so the two differ
+/// for a wallet upgraded in another language.
+fn names_the_wallet_seed(derived: &MnemonicSeed, hd_chain_fingerprint: Option<&[u8; 32]>) -> bool {
+    hd_chain_fingerprint
+        .is_none_or(|recorded| &crate::zcashd_wallet::encode_seed_fingerprint(recorded) == derived.fingerprint())
 }
 
 /// The ZIP-32 seed fingerprint of the wallet's pre-mnemonic legacy HD seed, if
@@ -240,6 +254,8 @@ fn transparent_key_entry(
 
 #[cfg(test)]
 mod tests {
+    use secrecy::ExposeSecret;
+
     use super::*;
 
     #[test]
@@ -264,6 +280,27 @@ mod tests {
         assert_eq!(
             fp,
             derive_legacy_mnemonic_seed(&seed).unwrap().fingerprint()
+        );
+    }
+
+    /// The mnemonic derived from a legacy seed stands in for the wallet's
+    /// own only when no `mnemonichdchain` record names another seed.
+    #[test]
+    fn derived_mnemonic_is_checked_against_the_hd_chain() {
+        let seed = LegacySeed::from_vec(vec![0u8; 32]).expect("32 bytes");
+        let derived = derive_legacy_mnemonic_seed(&seed).expect("valid seed");
+        let matching = zip32::fingerprint::SeedFingerprint::from_seed(derived.seed().expose_secret())
+            .expect("a 64-byte seed has a fingerprint")
+            .to_bytes();
+        let other = [0xEEu8; 32];
+
+        assert_eq!(
+            [
+                names_the_wallet_seed(&derived, None),
+                names_the_wallet_seed(&derived, Some(&matching)),
+                names_the_wallet_seed(&derived, Some(&other)),
+            ],
+            [true, true, false]
         );
     }
 }

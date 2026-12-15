@@ -61,7 +61,10 @@ and this library adheres to Rust's notion of
   (the identifier zcashd reserves for legacy transparent addresses derived
   from system randomness), where the mnemonic — or, for a pre-mnemonic
   wallet, the mnemonic zcashd's upgrade would derive from its legacy HD
-  seed — is recoverable. The account therefore imports from that location
+  seed — is recoverable. The derived mnemonic is not used when the wallet's
+  `mnemonichdchain` record names another seed, which happens when an
+  encrypted mnemonic is skipped in a wallet that zcashd upgraded in a
+  language other than English. The account therefore imports from that location
   like any other seed-derived account, including into viewing-only wallets.
   A wallet with no seed material at all still exports it as a bare
   transparent address set.
