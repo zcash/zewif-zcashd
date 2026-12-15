@@ -27,8 +27,8 @@ and this library adheres to Rust's notion of
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own
   account, keyed by the key's extended full viewing key, with provenance
-  `zcashd_sapling_key` and (where the key's metadata records one) its seed
-  derivation. The provenance `zcashd_legacy` still identifies only the
+  `zcashd_sapling_key` and (where the key's metadata records one under a
+  seed the document exports) its seed derivation. The provenance `zcashd_legacy` still identifies only the
   synthesized legacy account. A key gets no account when another key already
   scans with its incoming viewing key: the Sapling receiver key and the
   internal (change) key of a stored UFVK, both of which zcashd also stores in

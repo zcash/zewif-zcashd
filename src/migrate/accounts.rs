@@ -16,7 +16,7 @@ use zewif::{
 use crate::migrate::MigrateError;
 use crate::{
     ZcashdWallet,
-    migrate::secrets::sapling_hrps,
+    migrate::secrets::{legacy_seed_fingerprint, sapling_hrps},
     zcashd_wallet::{MnemonicSeed, UfvkFingerprint, encode_seed_fingerprint},
 };
 
@@ -235,6 +235,12 @@ pub(crate) fn build_accounts(
     );
     let (_, extfvk_hrp) = sapling_hrps(wallet.network());
     let network_type = params.network_type();
+    // The seeds the secret store exports (see `build_secret_store`).
+    let exported_seeds: Vec<SeedFingerprint> = mnemonic_seed
+        .map(|seed| seed.fingerprint().clone())
+        .into_iter()
+        .chain(legacy_seed_fingerprint(wallet)?)
+        .collect();
     let mut legacy_sapling: Vec<(String, KeySource, DiversifiableFullViewingKey)> = wallet
         .sapling_keys()
         .keypairs()
@@ -249,6 +255,7 @@ pub(crate) fn build_accounts(
                 key.metadata().seed_fp(),
                 key.metadata().hd_keypath().map(|s| s.as_str()),
                 &network_type,
+                &exported_seeds,
             );
             let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, &efvk);
             Some((encoding, source, dfvk))
@@ -468,18 +475,22 @@ fn orphaned<'a, K, M>(
 /// The key source of a legacy Sapling spending key, from its zcashd key
 /// metadata.
 ///
-/// A key whose metadata records both a seed fingerprint and a parseable HD
-/// keypath is seed-derived: a standard ZIP-32 path (`m/32'/coin'/account'`)
-/// yields that account index, and zcashd's post-v4.7.0 legacy path
-/// (`m/32'/coin'/0x7FFFFFFF'/i'`) yields the legacy account index with the
-/// path's address index. Anything else (an imported key, or metadata this
-/// crate cannot interpret) is `Imported`; the spending key itself travels in
-/// the secret store either way.
+/// A key whose metadata records both the fingerprint of one of
+/// `exported_seeds` and a parseable HD keypath is seed-derived: a standard
+/// ZIP-32 path (`m/32'/coin'/account'`) yields that account index, and
+/// zcashd's post-v4.7.0 legacy path (`m/32'/coin'/0x7FFFFFFF'/i'`) yields the
+/// legacy account index with the path's address index. Anything else is
+/// `Imported`: a key with no metadata, metadata this crate cannot interpret,
+/// or a key that `z_importwallet` stored with the fingerprint of another
+/// wallet's seed. The spending key itself travels in the secret store either
+/// way.
 fn sapling_key_source<C: NetworkConstants>(
     seed_fp: Option<&[u8; 32]>,
     hd_keypath: Option<&str>,
     network: &C,
+    exported_seeds: &[SeedFingerprint],
 ) -> KeySource {
+    let seed_fp = seed_fp.filter(|fp| exported_seeds.contains(&encode_seed_fingerprint(fp)));
     let derived = seed_fp.zip(hd_keypath).and_then(|(fp, path)| {
         match ZcashdHdDerivation::parse_hd_path(network, path) {
             Ok(ZcashdHdDerivation::Zip32 { account_id }) => Some(DerivedKeySource::new(
@@ -846,9 +857,14 @@ mod tests {
         );
     }
 
+    /// The exported seeds of a wallet whose seed has fingerprint [`FP`].
+    fn exported() -> [SeedFingerprint; 1] {
+        [encode_seed_fingerprint(&FP)]
+    }
+
     #[test]
     fn sapling_key_source_maps_zip32_path() {
-        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/3'"), &TEST_NET);
+        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/3'"), &TEST_NET, &exported());
         let KeySource::Derived(derived) = source else {
             panic!("expected a derived key source, got {source:?}");
         };
@@ -859,7 +875,7 @@ mod tests {
 
     #[test]
     fn sapling_key_source_maps_post470_legacy_path() {
-        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/2147483647'/5'"), &TEST_NET);
+        let source = sapling_key_source(Some(&FP), Some("m/32'/1'/2147483647'/5'"), &TEST_NET, &exported());
         let KeySource::Derived(derived) = source else {
             panic!("expected a derived key source, got {source:?}");
         };
@@ -870,11 +886,21 @@ mod tests {
     #[test]
     fn sapling_key_source_without_metadata_is_imported() {
         assert!(matches!(
-            sapling_key_source(None, Some("m/32'/1'/3'"), &TEST_NET),
+            sapling_key_source(None, Some("m/32'/1'/3'"), &TEST_NET, &exported()),
             KeySource::Imported
         ));
         assert!(matches!(
-            sapling_key_source(Some(&FP), None, &TEST_NET),
+            sapling_key_source(Some(&FP), None, &TEST_NET, &exported()),
+            KeySource::Imported
+        ));
+    }
+
+    /// `z_importwallet` stores the exporting wallet's seed fingerprint on a
+    /// key; a document that does not export that seed cannot derive the key.
+    #[test]
+    fn sapling_key_source_under_a_seed_not_exported_is_imported() {
+        assert!(matches!(
+            sapling_key_source(Some(&FP), Some("m/32'/1'/3'"), &TEST_NET, &[]),
             KeySource::Imported
         ));
     }
@@ -883,12 +909,12 @@ mod tests {
     fn sapling_key_source_with_unparseable_path_is_imported() {
         // A BIP-44 transparent path is not a Sapling ZIP-32 path.
         assert!(matches!(
-            sapling_key_source(Some(&FP), Some("m/44'/1'/0'/0/5"), &TEST_NET),
+            sapling_key_source(Some(&FP), Some("m/44'/1'/0'/0/5"), &TEST_NET, &exported()),
             KeySource::Imported
         ));
         // A coin type for the wrong network is rejected by the parser.
         assert!(matches!(
-            sapling_key_source(Some(&FP), Some("m/32'/133'/3'"), &TEST_NET),
+            sapling_key_source(Some(&FP), Some("m/32'/133'/3'"), &TEST_NET, &exported()),
             KeySource::Imported
         ));
     }
