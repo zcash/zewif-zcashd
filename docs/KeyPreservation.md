@@ -56,16 +56,19 @@ than as a separate per-address key registry:
   the account's viewing key (`AccountViewingKey::Ufvk`). This is the full
   viewing capability for the account's Orchard, Sapling, and transparent
   receivers.
-- The **synthesized legacy account** (see
-  [TransactionAssignment.md](TransactionAssignment.md)) is keyed as a
-  transparent address set and carries every legacy transparent, Sapling, and
-  Sprout address the wallet knows. Each Sapling and Sprout address carries its
-  protocol address; the corresponding spending key (from which the incoming and
-  full viewing keys are derivable) lives in the secret store.
-- **View-only imported Sapling keys** (extended FVKs imported with
-  `addDefaultAddress=false`, which have no companion `sapzaddr` record) are
-  recovered by computing their canonical default address, so the address is not
-  lost even when no spending key is present.
+- **Legacy Sapling spending keys** and **view-only Sapling viewing keys** each
+  get an account that carries the key's extended full viewing key
+  (`AccountViewingKey::SaplingExtFvk`), unless another account already scans
+  with that key (see [TransactionAssignment.md](TransactionAssignment.md)). A
+  view-only key imported with `addDefaultAddress=false`, which has no companion
+  `sapzaddr` record, also has its canonical default address computed, so the
+  address is not lost.
+- The **synthesized legacy account** carries the legacy transparent and Sprout
+  addresses. When the wallet has a seed it is keyed by the UFVK derived at
+  account `0x7FFFFFFF`; otherwise it is keyed as a transparent address set.
+  Each transparent address that has a public key carries it, and each Sprout
+  address carries its protocol address; the corresponding spending keys live
+  in the secret store.
 
 ## What is deliberately not stored
 

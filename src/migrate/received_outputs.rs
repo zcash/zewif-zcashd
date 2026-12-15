@@ -20,10 +20,10 @@ use crate::{
 /// Attach the wallet's received shielded outputs to the accounts that can view
 /// them.
 ///
-/// Sapling notes are routed to the account (a legacy Sapling account, or a
-/// unified account's Sapling component) whose incoming viewing key matches
-/// the note's, and Orchard notes to the unified account
-/// whose incoming viewing key matches the action's; both fall back to the
+/// Sapling notes are routed to the account whose Sapling incoming viewing key
+/// matches the note's (a Sapling-key account, or a UFVK account's Sapling
+/// component), and Orchard notes to the UFVK account whose incoming viewing
+/// key matches the action's; both fall back to the
 /// synthesized legacy account when no account matches. Sprout notes are all
 /// attributed to the legacy account.
 ///

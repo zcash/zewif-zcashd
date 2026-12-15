@@ -245,9 +245,9 @@ fn transparent_spend_info(
 fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
-    // with that key's scope. Every stored Sapling key has such an account, so
-    // an address that no account views is not expected; it would fall back to
-    // the legacy account as foreign material.
+    // with that key's scope. An address that no account views falls back to
+    // the legacy account as foreign material: one whose key is held only in
+    // an encrypted record that was skipped, for instance.
     let route = |ivk: &zewif::sapling::SaplingIncomingViewingKey| -> (usize, KeyScope) {
         accounts
             .sapling_routes

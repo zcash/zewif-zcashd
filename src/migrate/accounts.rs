@@ -48,19 +48,20 @@ pub(crate) struct WalletAccounts {
     /// ascending by viewing-key encoding), followed by the synthesized legacy
     /// account.
     pub accounts: Vec<Account>,
-    /// Maps each unified account's zcashd UFVK fingerprint to its index in
-    /// [`Self::accounts`], used to route unified addresses.
+    /// Maps the zcashd UFVK fingerprint of each unified account and of each
+    /// orphaned-UFVK account to its index in [`Self::accounts`], used to
+    /// route unified addresses.
     pub ufvk_index: HashMap<UfvkFingerprint, usize>,
-    /// For each unified account, its index in [`Self::accounts`] paired with
-    /// the parsed UFVK, used to route Orchard received outputs by matching
-    /// incoming viewing keys.
+    /// For each unified account and each orphaned-UFVK account, its index in
+    /// [`Self::accounts`] paired with the parsed UFVK, used to route Orchard
+    /// received outputs by matching incoming viewing keys.
     pub unified: Vec<(usize, UnifiedFullViewingKey)>,
     /// Maps each Sapling incoming viewing key that an account carries to
     /// that account's index in [`Self::accounts`] and the key's scope, used
     /// to route Sapling addresses and received notes. It covers the external
-    /// and internal IVKs of each legacy Sapling account's key and of the
-    /// Sapling component of each unified account and of the legacy
-    /// account's UFVK. The IVK is the join
+    /// and internal IVKs of each legacy Sapling and view-only account's key
+    /// and of the Sapling component of each UFVK account, the legacy
+    /// account's included. The IVK is the join
     /// key because zcashd indexes both record kinds by IVK (`sapzaddr`
     /// records and `SaplingNoteData`); it is migration-internal routing
     /// metadata only. The viewing capability each account exports is the
@@ -80,15 +81,16 @@ pub(crate) struct WalletAccounts {
 
 /// Build the accounts for a zcashd wallet.
 ///
-/// Each zcashd unified account becomes a [`AccountViewingKey::Ufvk`] account,
-/// and each legacy Sapling spending key becomes a
-/// [`AccountViewingKey::SaplingExtFvk`] account, mirroring zcashd's treatment
-/// of each `z_getnewaddress` key as its own pool of funds. Everything else —
-/// legacy transparent keys (derived, imported, watch-only) and Sprout keys —
-/// is collected into a single synthesized legacy account keyed by
-/// [`AccountViewingKey::TransparentAddressSet`], mirroring zcashd's own
-/// account-0x7FFFFFFF legacy pool. Sprout addresses within it carry their own
-/// protocol addresses; all spending keys live in the secret store.
+/// Each zcashd unified account, and each stored UFVK that no unified account
+/// claims, becomes a [`AccountViewingKey::Ufvk`] account. Each legacy Sapling
+/// spending key and each view-only Sapling viewing key that no other account
+/// scans with becomes a [`AccountViewingKey::SaplingExtFvk`] account.
+/// Everything else (legacy transparent keys and Sprout keys) is collected
+/// into a single synthesized legacy account, mirroring zcashd's
+/// account-0x7FFFFFFF pool: keyed by the UFVK derived there when
+/// `mnemonic_seed` is given, and by
+/// [`AccountViewingKey::TransparentAddressSet`] otherwise. All spending keys
+/// live in the secret store.
 pub(crate) fn build_accounts(
     wallet: &ZcashdWallet,
     params: &impl consensus::Parameters,

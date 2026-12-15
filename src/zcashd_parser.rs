@@ -899,8 +899,8 @@ impl<'a> ZcashdParser<'a> {
             .dump
             .record_for_keyname("mnemonicphrase")?;
         // The `mnemonicphrase` record is keyed by the seed's ZIP 32
-        // fingerprint; the same value is recorded in the mnemonic HD chain
-        // (`seed_fp`), which is the source used during migration.
+        // fingerprint, which is checked below against the phrase. Migration
+        // derives the fingerprint from the phrase.
         let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
         let bip39_mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
         self.mark_key_parsed(&key);
@@ -1286,8 +1286,6 @@ fn sapling_fvk_fingerprint(extfvk: &::sapling::zip32::ExtendedFullViewingKey) ->
     out
 }
 
-/// Whether a 32-byte secp256k1 scalar derives the given public key, used to
-/// confirm a decrypted transparent key (and thus the wallet passphrase).
 /// Checks that a mnemonic phrase record is keyed by the ZIP 32 fingerprint of
 /// the seed its phrase derives, as zcashd does when it loads the record.
 ///
@@ -1332,6 +1330,8 @@ fn checked_legacy_seed(
     Ok(seed)
 }
 
+/// Whether a 32-byte secp256k1 scalar derives the given public key, used to
+/// confirm a decrypted transparent key (and thus the wallet passphrase).
 fn derived_pubkey_matches(scalar: &[u8; 32], pubkey: &PubKey) -> bool {
     let Ok(secret_key) = secp256k1::SecretKey::from_secret_bytes(*scalar) else {
         return false;
