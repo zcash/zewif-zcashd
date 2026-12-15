@@ -32,7 +32,7 @@ impl KeyPair {
 
 impl KeyPair {
     pub fn new(pubkey: PubKey, privkey: PrivKey, metadata: KeyMetadata) -> Result<Self> {
-        let hash = hash256(Data::concat(&[&pubkey, &privkey]));
+        let hash = key_pair_checksum(&pubkey, privkey.data());
         if hash != privkey.hash() {
             return Err(ParseErrorKind::KeyPairMismatch.into());
         }
@@ -55,7 +55,7 @@ impl KeyPair {
         metadata: KeyMetadata,
     ) -> Self {
         let blob = der_blob_from_scalar(scalar);
-        let hash = hash256(Data::concat(&[&pubkey, &blob]));
+        let hash = key_pair_checksum(&pubkey, &blob);
         let privkey = PrivKey::from_raw(blob, hash);
         Self {
             pubkey,
