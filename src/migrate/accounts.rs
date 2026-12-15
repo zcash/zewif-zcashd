@@ -391,7 +391,7 @@ fn insert_sapling_routes(
 }
 
 /// The incoming viewing key of a Sapling viewing key at `scope`.
-fn sapling_ivk(
+pub(crate) fn sapling_ivk(
     dfvk: &DiversifiableFullViewingKey,
     scope: zip32::Scope,
 ) -> SaplingIncomingViewingKey {
@@ -399,7 +399,7 @@ fn sapling_ivk(
 }
 
 /// The viewing key of a Sapling extended spending key.
-fn sapling_key_dfvk(extsk: &sapling::zip32::ExtendedSpendingKey) -> DiversifiableFullViewingKey {
+pub(crate) fn sapling_key_dfvk(extsk: &sapling::zip32::ExtendedSpendingKey) -> DiversifiableFullViewingKey {
     #[allow(deprecated)]
     extsk
         .to_extended_full_viewing_key()

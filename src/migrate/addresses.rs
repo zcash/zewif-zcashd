@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use sapling::zip32::DiversifiableFullViewingKey;
 use secp256k1::PublicKey;
 use zcash_address::{ToAddress, ZcashAddress};
 use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
@@ -16,7 +17,7 @@ use crate::{
     ZcashdWallet,
     migrate::{
         WalletAccounts,
-        accounts::{scope_for_change, transparent_key_route},
+        accounts::{sapling_ivk, sapling_key_dfvk, scope_for_change, transparent_key_route},
         primitives::address_network_from_zewif,
     },
     zcashd_wallet::{
@@ -242,6 +243,20 @@ fn transparent_spend_info(
     }
 }
 
+/// Whether zcashd left the default address of a Sapling spending key out of
+/// the wallet database when it created or imported the key.
+///
+/// This is zcashd's own test, from the load-time code that writes the missing
+/// records: every key but those derived from the mnemonic seed, whose
+/// addresses it always wrote. `mnemonic_fingerprint` is that seed's
+/// fingerprint, if the wallet has one.
+fn default_address_was_unpersisted(
+    key_seed_fingerprint: Option<&[u8; 32]>,
+    mnemonic_fingerprint: Option<&[u8; 32]>,
+) -> bool {
+    mnemonic_fingerprint.is_none_or(|fingerprint| key_seed_fingerprint != Some(fingerprint))
+}
+
 fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
@@ -275,18 +290,41 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
         emitted.insert(*ivk);
     }
 
+    let default_address = |dfvk: &DiversifiableFullViewingKey| -> String {
+        let (_j, payment_address) = dfvk.default_address();
+        ZcashAddress::from_sapling(
+            address_network_from_zewif(network),
+            payment_address.to_bytes(),
+        )
+        .to_string()
+    };
+
+    // zcashd before v4.7.0 did not persist a spending key's default address;
+    // later versions write the `sapzaddr` record when they load the wallet.
+    // Recover it for a wallet they have not loaded.
+    let mnemonic_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
+    for key in wallet.sapling_keys().keypairs() {
+        if !default_address_was_unpersisted(key.metadata().seed_fp(), mnemonic_fingerprint) {
+            continue;
+        }
+        let dfvk = sapling_key_dfvk(key.extsk());
+        let addr_str = default_address(&dfvk);
+        if collected.iter().any(|(existing, _, _, _)| *existing == addr_str) {
+            continue;
+        }
+        let ivk = sapling_ivk(&dfvk, zip32::Scope::External);
+        let (target, scope) = route(&ivk);
+        collected.push((addr_str.clone(), zewif::sapling::Address::new(addr_str), scope, target));
+        emitted.insert(ivk);
+    }
+
     // View-only extended FVKs imported with `addDefaultAddress=false` have no
     // companion `sapzaddr`; recover the canonical default address.
     for (ivk, extfvk) in wallet.sapling_extended_full_viewing_keys() {
         if !emitted.insert(*ivk) {
             continue;
         }
-        let (_j, payment_address) = extfvk.to_diversifiable_full_viewing_key().default_address();
-        let addr_str = ZcashAddress::from_sapling(
-            address_network_from_zewif(network),
-            payment_address.to_bytes(),
-        )
-        .to_string();
+        let addr_str = default_address(&extfvk.to_diversifiable_full_viewing_key());
         let (target, scope) = route(ivk);
         collected.push((addr_str.clone(), zewif::sapling::Address::new(addr_str), scope, target));
     }
@@ -388,6 +426,26 @@ mod tests {
     /// Two distinct account indices.
     const FIRST_ACCOUNT: usize = 1;
     const SECOND_ACCOUNT: usize = 2;
+
+    /// zcashd persisted the default address only of a key derived from the
+    /// mnemonic seed; one from the legacy seed, an imported one, and any key
+    /// of a wallet with no mnemonic lack it.
+    #[test]
+    fn only_a_mnemonic_derived_key_has_its_default_address_persisted() {
+        let mnemonic = [0x11u8; 32];
+        let legacy = [0x22u8; 32];
+
+        assert_eq!(
+            [
+                default_address_was_unpersisted(Some(&mnemonic), Some(&mnemonic)),
+                default_address_was_unpersisted(Some(&legacy), Some(&mnemonic)),
+                default_address_was_unpersisted(None, Some(&mnemonic)),
+                default_address_was_unpersisted(Some(&legacy), None),
+                default_address_was_unpersisted(None, None),
+            ],
+            [false, true, true, true, true]
+        );
+    }
 
     /// The compressed public key of `secret`, as zcashd serializes it.
     fn pubkey(secret: u8) -> PubKey {
