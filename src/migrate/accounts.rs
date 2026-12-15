@@ -291,26 +291,39 @@ pub(crate) fn build_accounts(
         .map(|efvk| efvk.to_diversifiable_full_viewing_key())
         .collect();
     let scanned_ivks = scanned_sapling_ivks(&covered_ivks, &sapling_dfvks, &view_only_dfvks);
-    let mut view_only_sapling: Vec<(String, DiversifiableFullViewingKey)> = wallet
+    let mut view_only_sapling: Vec<(String, KeySource, DiversifiableFullViewingKey)> = wallet
         .sapling_extended_full_viewing_keys()
-        .values()
-        .filter_map(|efvk| {
+        .iter()
+        .filter_map(|(ivk, efvk)| {
             let dfvk = efvk.to_diversifiable_full_viewing_key();
             if scanned_ivks.contains(&sapling_ivk(&dfvk, zip32::Scope::External)) {
                 return None;
             }
+            // A viewing key retained from a skipped encrypted spending key
+            // still has that key's metadata, and the seed it names may be
+            // exported.
+            let source = wallet.skipped_sapling_key_metadata().get(ivk).map_or(
+                KeySource::Imported,
+                |metadata| {
+                    sapling_key_source(
+                        metadata.seed_fp(),
+                        metadata.hd_keypath().map(|s| s.as_str()),
+                        &network_type,
+                        &exported_seeds,
+                    )
+                },
+            );
             let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, efvk);
-            Some((encoding, dfvk))
+            Some((encoding, source, dfvk))
         })
         .collect();
-    view_only_sapling.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (i, (encoding, dfvk)) in view_only_sapling.into_iter().enumerate() {
+    view_only_sapling.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+    for (i, (encoding, source, dfvk)) in view_only_sapling.into_iter().enumerate() {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
         account.set_name(format!("zcashd sapling viewing key {i}"));
-        // A view-only account has no exported spending derivation.
-        account.set_key_source(KeySource::Imported);
+        account.set_key_source(source);
         account.set_provenance(ZCASHD_SAPLING_VIEWING_KEY_PROVENANCE);
         account.set_purpose(AccountPurpose::ViewOnly);
 

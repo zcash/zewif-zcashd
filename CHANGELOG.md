@@ -41,6 +41,10 @@ and this library adheres to Rust's notion of
   `zcashd_sapling_viewing_key`, key source `Imported` and purpose `ViewOnly`.
   This includes keys imported with `z_importviewingkey` and plaintext viewing
   keys from `csapzkey` records when the encrypted spending keys are skipped.
+  A key from a `csapzkey` record carries its seed derivation in place of
+  `Imported` where its metadata records one under a seed the document
+  exports, as zcashd keeps a plaintext mnemonic or legacy HD seed when it
+  encrypts a wallet.
   A viewing key gets no account when the wallet also holds its spending key,
   when an account already scans with its incoming viewing key, or when it is
   the internal (change) key of another view-only key. Previously

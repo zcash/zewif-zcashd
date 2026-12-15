@@ -307,6 +307,7 @@ impl<'a> ZcashdParser<'a> {
 
         // sapextfvk and the plaintext viewing keys of skipped csapzkey records
         let sapling_extended_full_viewing_keys = self.parse_sapling_extended_full_viewing_keys()?;
+        let skipped_sapling_key_metadata = self.parse_skipped_sapling_key_metadata()?;
 
         // tx
         let transactions = self.parse_transactions(self.strict)?;
@@ -390,7 +391,8 @@ impl<'a> ZcashdParser<'a> {
             watch_scripts,
             witnesscachesize,
         )
-        .with_parsed_mnemonic(mnemonic_phrase);
+        .with_parsed_mnemonic(mnemonic_phrase)
+        .with_skipped_sapling_key_metadata(skipped_sapling_key_metadata);
 
         Ok((wallet, self.unparsed_keys.borrow().clone()))
     }
@@ -665,6 +667,26 @@ impl<'a> ZcashdParser<'a> {
             }
         }
         Ok(viewing_keys)
+    }
+
+    /// The `sapzkeymeta` record of each skipped `csapzkey` record, keyed by
+    /// incoming viewing key. The metadata is not encrypted, and says where a
+    /// key whose viewing key is retained is derived.
+    fn parse_skipped_sapling_key_metadata(
+        &self,
+    ) -> Result<HashMap<SaplingIncomingViewingKey, KeyMetadata>, Error> {
+        let mut metadata = HashMap::new();
+        if !self.skip_encrypted() {
+            return Ok(metadata);
+        }
+        for key in self.dump.records_for_keyname_or_empty("csapzkey")?.keys() {
+            let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "csapzkey ivk")?;
+            let metakey = DBKey::new("sapzkeymeta", &key.data);
+            if let Ok(value) = self.dump.value_for_key(&metakey) {
+                metadata.insert(ivk, parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?);
+            }
+        }
+        Ok(metadata)
     }
 
     fn parse_sprout_keys(&self, _master_key: Option<&[u8; 32]>) -> Result<Option<SproutKeys>, Error> {

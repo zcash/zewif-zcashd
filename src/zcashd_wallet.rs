@@ -71,6 +71,7 @@ pub struct ZcashdWallet {
     sapling_keys: SaplingKeys,
     sapling_z_addresses: HashMap<SaplingZPaymentAddress, SaplingIncomingViewingKey>,
     send_recipients: HashMap<TxId, Vec<RecipientMapping>>,
+    skipped_sapling_key_metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
     sprout_keys: Option<SproutKeys>,
     wallet_keys: Option<WalletKeys>,
     transactions: HashMap<TxId, WalletTx>,
@@ -133,6 +134,7 @@ impl ZcashdWallet {
             sapling_keys,
             sapling_z_addresses,
             send_recipients,
+            skipped_sapling_key_metadata: HashMap::new(),
             sprout_keys,
             wallet_keys,
             transactions,
@@ -140,6 +142,22 @@ impl ZcashdWallet {
             watch_scripts,
             witnesscachesize,
         }
+    }
+
+    pub(crate) fn with_skipped_sapling_key_metadata(
+        mut self,
+        metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
+    ) -> Self {
+        self.skipped_sapling_key_metadata = metadata;
+        self
+    }
+
+    /// The plaintext metadata of each Sapling key whose encrypted spending
+    /// key was skipped, keyed by incoming viewing key.
+    pub(crate) fn skipped_sapling_key_metadata(
+        &self,
+    ) -> &HashMap<SaplingIncomingViewingKey, KeyMetadata> {
+        &self.skipped_sapling_key_metadata
     }
 
     pub(crate) fn with_parsed_mnemonic(mut self, mnemonic: Option<WalletMnemonic>) -> Self {

@@ -16,7 +16,7 @@
 mod common;
 
 use common::require_fixture_dump;
-use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, ProtocolAddress};
+use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, KeySource, ProtocolAddress};
 use zewif_zcashd::{
     EncryptedKeyPolicy, Error, SecretVec, ZcashdDump, ZcashdParser, ZcashdWallet, migrate_to_zewif,
 };
@@ -200,6 +200,20 @@ fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
         .expect("the Sapling viewing account");
     assert!(sapling_accounts.next().is_none());
     assert_eq!(account.purpose(), Some(AccountPurpose::ViewOnly));
+    // The seed is exported without the passphrase, so the key keeps the
+    // derivation that the decrypted wallet records for it.
+    let decrypted_wallet =
+        parse_encrypted(dump, decrypt_with(PASSPHRASE)).expect("decrypts with correct passphrase");
+    let decrypted = migrate_to_zewif(&decrypted_wallet, BlockHeight::from_u32(1), None)
+        .expect("migrates the decrypted wallet");
+    let decrypted_source = decrypted.wallets()[0]
+        .accounts()
+        .iter()
+        .find(|account| matches!(account.viewing_key(), AccountViewingKey::SaplingExtFvk(_)))
+        .expect("the Sapling spending account")
+        .key_source();
+    assert!(matches!(decrypted_source, Some(KeySource::Derived(_))));
+    assert_eq!(account.key_source(), decrypted_source);
 
     let expected =
         sapling::zip32::ExtendedSpendingKey::from_bytes(&hex::decode(Z_EXTSK_HEX).unwrap())
