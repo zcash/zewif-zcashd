@@ -36,13 +36,13 @@ and this library adheres to Rust's notion of
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own
   account, keyed by the key's extended full viewing key, with provenance
-  `zcashd_sapling_key` and (where the key's metadata records one under a
-  seed the document exports) its seed derivation. The provenance `zcashd_legacy` still identifies only the
-  synthesized legacy account. A key gets no account when an exported UFVK
-  account or another exported Sapling spending account already scans with
-  its incoming viewing key. This covers the receiver and change keys of a
-  stored UFVK, both of which zcashd stores in the Sapling keystore, and the
-  change key of another exported Sapling spending account.
+  `zcashd_sapling_key` and, if an exported seed reproduces the extended full
+  viewing key at the recorded path, its seed derivation. The provenance
+  `zcashd_legacy` still identifies only the synthesized legacy account. A key
+  gets no account when an exported UFVK or Sapling spending account already
+  scans with its incoming viewing key. This covers the receiver and change
+  keys of a stored UFVK, both of which zcashd stores in the Sapling keystore,
+  and the change key of another exported Sapling spending account.
   Previously legacy Sapling keys traveled only in the secret store, so a
   viewing-only importer had no account under which to represent them.
 - `migrate_to_zewif` now exports each view-only Sapling extended full viewing
@@ -51,9 +51,8 @@ and this library adheres to Rust's notion of
   This includes keys imported with `z_importviewingkey` and plaintext viewing
   keys from `csapzkey` records when the encrypted spending keys are skipped.
   A key from a `csapzkey` record carries its seed derivation in place of
-  `Imported` where its metadata records one under a seed the document
-  exports, as zcashd keeps a plaintext mnemonic or legacy HD seed when it
-  encrypts a wallet.
+  `Imported` if an exported seed reproduces the extended full viewing key at
+  the recorded path.
   A viewing key gets no account when an exported account already scans with
   its incoming viewing key (including the internal scope of another
   view-only account). Previously

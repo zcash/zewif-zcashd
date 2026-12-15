@@ -28,11 +28,14 @@ importing wallet scans and spends per viewing key (`build_accounts`):
 - **One account per legacy Sapling spending key.** Keyed by the key's extended
   full viewing key (`AccountViewingKey::SaplingExtFvk`), named
   `zcashd legacy sapling <i>`, with provenance `zcashd_sapling_key`. Its key
-  source is seed-derived when the key's metadata names a seed the document
-  exports and a path this crate can parse, and `Imported` otherwise.
+  source is seed-derived when its metadata names an exported seed that
+  reproduces the extended full viewing key at the recorded path, and
+  `Imported` otherwise.
 - **One account per view-only Sapling viewing key.** Keyed the same way, named
   `zcashd sapling viewing key <i>`, with provenance
-  `zcashd_sapling_viewing_key`, key source `Imported` and purpose `ViewOnly`.
+  `zcashd_sapling_viewing_key` and purpose `ViewOnly`. Its key source is
+  `Imported` unless it comes from a skipped `csapzkey` record and its
+  seed derivation can be verified in the same way.
 - **One synthesized "Legacy" account,** mirroring `zcashd` account
   `0x7FFFFFFF`. It collects the legacy transparent and Sprout material, and
   any Sapling material no other account views. When the wallet has a mnemonic
