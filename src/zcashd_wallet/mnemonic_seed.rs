@@ -1,4 +1,4 @@
-use secrecy::{SecretVec, Zeroize};
+use secrecy::{ExposeSecret, SecretVec, Zeroize};
 use zewif::{Bip39Mnemonic, MnemonicLanguage, SeedFingerprint};
 
 use crate::zcashd_wallet::encode_seed_fingerprint;
@@ -105,24 +105,29 @@ pub enum MnemonicSeedError {
     },
 }
 
-/// Derives the seed of a wallet's recorded mnemonic and checks it against
-/// the fingerprint stored in the wallet's mnemonic HD chain record.
-///
-/// Inputs are the wallet's `mnemonicphrase` record and the seed fingerprint
-/// of its `mnemonichdchain` record, either of which may be absent.
-///
-/// Returns `Ok(None)` when the wallet records no mnemonic or an empty
-/// phrase. Returns the errors of [`MnemonicSeed::from_mnemonic`], and
-/// [`MnemonicSeedError::FingerprintMismatch`] when an HD chain fingerprint is
-/// present and differs from the derived fingerprint.
+#[derive(Debug)]
+pub(crate) enum WalletMnemonic {
+    /// A phrase supplied to [`crate::ZcashdWallet::new`].
+    Phrase(Bip39Mnemonic),
+    /// A parsed phrase whose seed has been checked against the record key.
+    Seed(MnemonicSeed),
+}
+
+/// Gets the seed of a wallet's recorded mnemonic and checks it against
+/// the fingerprint stored in the wallet's mnemonic HD chain record, if present.
 pub(crate) fn recorded_mnemonic_seed(
-    mnemonic: Option<&Bip39Mnemonic>,
+    mnemonic: Option<&WalletMnemonic>,
     hd_chain_fingerprint: Option<&[u8; 32]>,
 ) -> Result<Option<MnemonicSeed>, MnemonicSeedError> {
-    let Some(mnemonic) = mnemonic.filter(|m| !m.mnemonic().is_empty()) else {
-        return Ok(None);
+    let seed = match mnemonic {
+        None => return Ok(None),
+        Some(WalletMnemonic::Phrase(phrase)) => MnemonicSeed::from_mnemonic(phrase.clone())?,
+        Some(WalletMnemonic::Seed(seed)) => MnemonicSeed {
+            mnemonic: seed.mnemonic.clone(),
+            seed: SecretVec::new(seed.seed.expose_secret().clone()),
+            fingerprint: seed.fingerprint.clone(),
+        },
     };
-    let seed = MnemonicSeed::from_mnemonic(mnemonic.clone())?;
     if let Some(recorded) = hd_chain_fingerprint.map(encode_seed_fingerprint)
         && recorded != seed.fingerprint
     {
@@ -158,8 +163,6 @@ fn bip39_language(
 
 #[cfg(test)]
 mod tests {
-    use secrecy::ExposeSecret;
-
     use super::*;
 
     fn spanish_phrase() -> (String, [u8; 64]) {
@@ -217,31 +220,32 @@ mod tests {
         .expect("64-byte seed")
         .to_bytes();
 
+        let mnemonic = WalletMnemonic::Seed(derived);
         let checked = recorded_mnemonic_seed(Some(&mnemonic), Some(&matching))
             .expect("matching fingerprints")
             .expect("a mnemonic is recorded");
-        assert_eq!(checked.fingerprint(), derived.fingerprint());
+        assert_eq!(checked.fingerprint(), &encode_seed_fingerprint(&matching));
 
         let unchecked = recorded_mnemonic_seed(Some(&mnemonic), None)
             .expect("no HD chain to check against")
             .expect("a mnemonic is recorded");
-        assert_eq!(unchecked.fingerprint(), derived.fingerprint());
+        assert_eq!(unchecked.fingerprint(), checked.fingerprint());
 
         let other = [0xEEu8; 32];
         assert!(matches!(
             recorded_mnemonic_seed(Some(&mnemonic), Some(&other)),
             Err(MnemonicSeedError::FingerprintMismatch { recorded, derived: d })
-                if recorded == encode_seed_fingerprint(&other) && &d == derived.fingerprint()
+                if recorded == encode_seed_fingerprint(&other) && &d == checked.fingerprint()
         ));
     }
 
     #[test]
-    fn absent_or_empty_mnemonic_yields_no_seed() {
+    fn only_an_absent_mnemonic_yields_no_seed() {
         assert!(matches!(recorded_mnemonic_seed(None, None), Ok(None)));
-        let empty = Bip39Mnemonic::new("", Some(MnemonicLanguage::English));
+        let empty = WalletMnemonic::Phrase(Bip39Mnemonic::new("", Some(MnemonicLanguage::English)));
         assert!(matches!(
             recorded_mnemonic_seed(Some(&empty), Some(&[0xEE; 32])),
-            Ok(None)
+            Err(MnemonicSeedError::InvalidPhrase)
         ));
     }
 }

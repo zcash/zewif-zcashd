@@ -20,8 +20,8 @@ use crate::{
     zcashd_wallet::{
         Address, BlockLocator, ClientVersion, DecryptionError, KeyMetadata, MasterKeyParams,
         MnemonicHDChain, MnemonicSeed, NetworkInfo, RecipientAddress, RecipientMapping, UfvkFingerprint,
-        UnifiedAccountMetadata, UnifiedAccounts, UnifiedAddressMetadata, decrypt_master_key,
-        decrypt_secret, encode_seed_fingerprint,
+        UnifiedAccountMetadata, UnifiedAccounts, UnifiedAddressMetadata, WalletMnemonic,
+        decrypt_master_key, decrypt_secret,
         orchard::OrchardNoteCommitmentTree,
         sapling::{SaplingKey, SaplingKeys, SaplingZPaymentAddress},
         sprout::{SproutKeys, SproutPaymentAddress, SproutSpendingKey},
@@ -375,7 +375,7 @@ impl<'a> ZcashdParser<'a> {
             min_version,
             legacy_hd_seed,
             mnemonic_hd_chain,
-            mnemonic_phrase,
+            None,
             network_info,
             orchard_note_commitment_tree,
             orderposnext,
@@ -389,7 +389,8 @@ impl<'a> ZcashdParser<'a> {
             unified_accounts,
             watch_scripts,
             witnesscachesize,
-        );
+        )
+        .with_parsed_mnemonic(mnemonic_phrase);
 
         Ok((wallet, self.unparsed_keys.borrow().clone()))
     }
@@ -875,44 +876,38 @@ impl<'a> ZcashdParser<'a> {
     fn parse_mnemonic_phrase(
         &self,
         master_key: Option<&[u8; 32]>,
-    ) -> Result<Option<Bip39Mnemonic>, Error> {
+    ) -> Result<Option<WalletMnemonic>, Error> {
         // Absent in wallets predating zcashd's v4.7.0 mnemonic support.
-        if !self.dump.has_keys_for_keyname("mnemonicphrase") {
-            // An encrypted wallet stores its mnemonic as a `cmnemonicphrase`
-            // record; the AES IV is the seed's ZIP-32 fingerprint (the record
-            // key). The decrypted plaintext is a serialized `MnemonicSeed`,
-            // identical to a plaintext `mnemonicphrase` value.
-            if self.dump.has_keys_for_keyname("cmnemonicphrase") {
-                let Some(master_key) = master_key else {
-                    self.skip_or_reject_encrypted(&["cmnemonicphrase"])?;
-                    return Ok(None);
-                };
-                let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
-                // The record key is the 32-byte ZIP-32 seed fingerprint, used
-                // directly as the AES IV source (its first 16 bytes).
-                let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
-                let ciphertext = parse!(buf = &value, Data, "cmnemonicphrase ciphertext")?;
-                let plaintext =
-                    decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
-                let bip39_mnemonic =
-                    parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
-                self.mark_key_parsed(&key);
-                check_mnemonic_fingerprint(&bip39_mnemonic, &key.data, "cmnemonicphrase")?;
-                return Ok(Some(bip39_mnemonic));
-            }
-            return Ok(None);
+        let mut seed = None;
+        if self.dump.has_keys_for_keyname("mnemonicphrase") {
+            let (key, value) = self.dump.record_for_keyname("mnemonicphrase")?;
+            let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+            let mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
+            seed = Some(check_mnemonic_fingerprint(mnemonic, &fingerprint, "mnemonicphrase")?);
+            self.mark_key_parsed(&key);
         }
-        let (key, value) = self
-            .dump
-            .record_for_keyname("mnemonicphrase")?;
-        // The `mnemonicphrase` record is keyed by the seed's ZIP 32
-        // fingerprint, which is checked below against the phrase. Migration
-        // derives the fingerprint from the phrase.
-        let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
-        let bip39_mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
+
+        if !self.dump.has_keys_for_keyname("cmnemonicphrase") {
+            return Ok(seed.map(WalletMnemonic::Seed));
+        }
+        let Some(master_key) = master_key else {
+            if seed.is_none() {
+                self.skip_or_reject_encrypted(&["cmnemonicphrase"])?;
+            }
+            return Ok(seed.map(WalletMnemonic::Seed));
+        };
+
+        let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
+        // The first 16 bytes of the record key (the seed's ZIP 32 fingerprint)
+        // supply the AES IV. The decrypted value has the same format as a
+        // plaintext `mnemonicphrase` value.
+        let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+        let ciphertext = parse!(buf = &value, Data, "cmnemonicphrase ciphertext")?;
+        let plaintext = decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
+        let mnemonic = parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
+        let decrypted = check_mnemonic_fingerprint(mnemonic, &fingerprint, "cmnemonicphrase")?;
         self.mark_key_parsed(&key);
-        check_mnemonic_fingerprint(&bip39_mnemonic, &key.data, "mnemonicphrase")?;
-        Ok(Some(bip39_mnemonic))
+        Ok(Some(WalletMnemonic::Seed(seed.unwrap_or(decrypted))))
     }
 
     fn parse_address_names(&self) -> Result<HashMap<Address, String>, Error> {
@@ -1309,29 +1304,19 @@ fn sapling_fvk_fingerprint(extfvk: &ExtendedFullViewingKey) -> [u8; 32] {
     out
 }
 
-/// Checks that a mnemonic phrase record is keyed by the ZIP 32 fingerprint of
-/// the seed its phrase derives, as zcashd does when it loads the record.
-///
-/// A phrase that is empty or does not parse is not checked here;
-/// [`ZcashdWallet::mnemonic_seed`] reports it.
+/// Validates a mnemonic phrase and checks that its record is keyed by the ZIP 32
+/// fingerprint of the seed it derives, as zcashd does when loading the record.
 fn check_mnemonic_fingerprint(
-    mnemonic: &Bip39Mnemonic,
-    fingerprint: &Data,
+    mnemonic: Bip39Mnemonic,
+    fingerprint: &SeedFingerprint,
     keyname: &'static str,
-) -> Result<(), Error> {
-    if mnemonic.mnemonic().is_empty() {
-        return Ok(());
-    }
-    let Ok(seed) = MnemonicSeed::from_mnemonic(mnemonic.clone()) else {
-        return Ok(());
-    };
-    let recorded = <[u8; 32]>::try_from(fingerprint.as_slice())
-        .ok()
-        .map(|bytes| encode_seed_fingerprint(&bytes));
-    if recorded.as_ref() != Some(seed.fingerprint()) {
+) -> Result<MnemonicSeed, Error> {
+    let seed = MnemonicSeed::from_mnemonic(mnemonic)
+        .map_err(|source| Error::InvalidMnemonic { keyname, source })?;
+    if fingerprint != seed.fingerprint() {
         return Err(Error::MnemonicFingerprintMismatch { keyname });
     }
-    Ok(())
+    Ok(seed)
 }
 
 /// The legacy HD seed of a record keyed by `fingerprint`.
@@ -1714,6 +1699,15 @@ mod tests {
         ClientVersion::from_integer(5_000_050)
     }
 
+    /// The language (0 for English) followed by a CompactSize-prefixed phrase.
+    fn english_mnemonic_value(phrase: &str) -> Vec<u8> {
+        assert!(phrase.len() < 253, "test helper only supports short phrases");
+        let mut value = 0u32.to_le_bytes().to_vec();
+        value.push(phrase.len() as u8);
+        value.extend_from_slice(phrase.as_bytes());
+        value
+    }
+
     /// A `mnemonicphrase` record is accepted when it is keyed by the
     /// fingerprint of the seed its phrase derives, and rejected otherwise, as
     /// zcashd rejects it.
@@ -1724,13 +1718,8 @@ mod tests {
         let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
             .expect("a BIP-39 seed has a fingerprint")
             .to_bytes();
-        // The record value is the language (English is 0) and the phrase as
-        // a length-prefixed string; a 24-word English phrase is under 253
-        // bytes, so its length prefix is one byte.
         let phrase = mnemonic.phrase();
-        let mut value = 0u32.to_le_bytes().to_vec();
-        value.push(u8::try_from(phrase.len()).expect("a short phrase"));
-        value.extend_from_slice(phrase.as_bytes());
+        let value = english_mnemonic_value(phrase);
         let parse_keyed_by = |key: &[u8; 32]| {
             let dump = dump_with_records(vec![(
                 make_bdb_key("mnemonicphrase", key),
@@ -1738,12 +1727,11 @@ mod tests {
             )]);
             ZcashdParser::new(&dump, ParseOptions::new())
                 .parse_mnemonic_phrase(None)
-                .map(|parsed| parsed.map(|m| m.mnemonic().to_string()))
         };
 
         assert!(matches!(
             parse_keyed_by(&fingerprint),
-            Ok(Some(parsed)) if parsed == phrase
+            Ok(Some(WalletMnemonic::Seed(seed))) if seed.mnemonic().mnemonic() == phrase
         ));
         assert!(matches!(
             parse_keyed_by(&[0xBBu8; 32]),
@@ -1751,6 +1739,44 @@ mod tests {
                 keyname: "mnemonicphrase"
             })
         ));
+    }
+
+    #[test]
+    fn invalid_mnemonic_records_are_rejected_with_or_without_encryption() {
+        use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+        use crate::zcashd_wallet::MnemonicSeedError;
+
+        let mut master_key = [0; 32];
+        getrandom::fill(&mut master_key).expect("random test master key");
+        for phrase in ["", "not a BIP-39 phrase"] {
+            let mut fingerprint = [0; 32];
+            getrandom::fill(&mut fingerprint).expect("random test record fingerprint");
+            let iv: [u8; 16] = fingerprint[..16].try_into().unwrap();
+            let value = english_mnemonic_value(phrase);
+            let mut buffer = [0; 64];
+            let ciphertext = cbc::Encryptor::<aes::Aes256>::new(&master_key.into(), &iv.into())
+                .encrypt_padded_b2b::<Pkcs7>(&value, &mut buffer)
+                .expect("the padded test phrase fits in the buffer");
+            let mut encrypted_value = vec![ciphertext.len() as u8];
+            encrypted_value.extend_from_slice(ciphertext);
+
+            for (keyname, value, key) in [
+                ("mnemonicphrase", value, None),
+                ("cmnemonicphrase", encrypted_value, Some(&master_key)),
+            ] {
+                let dump = dump_with_records(vec![(
+                    make_bdb_key(keyname, &fingerprint),
+                    Data::from_slice(&value),
+                )]);
+                assert!(matches!(
+                    ZcashdParser::new(&dump, ParseOptions::new()).parse_mnemonic_phrase(key),
+                    Err(Error::InvalidMnemonic {
+                        keyname: record,
+                        source: MnemonicSeedError::InvalidPhrase,
+                    }) if record == keyname
+                ));
+            }
+        }
     }
 
     /// A `unifiedfvk` record is read when the wallet has neither a

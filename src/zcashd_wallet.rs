@@ -60,7 +60,7 @@ pub struct ZcashdWallet {
     min_version: ClientVersion,
     legacy_hd_seed: Option<LegacySeed>,
     mnemonic_hd_chain: Option<MnemonicHDChain>,
-    bip39_mnemonic: Option<Bip39Mnemonic>,
+    mnemonic: Option<WalletMnemonic>,
     network_info: NetworkInfo,
     orchard_note_commitment_tree: OrchardNoteCommitmentTree,
     orderposnext: Option<i64>,
@@ -123,7 +123,7 @@ impl ZcashdWallet {
             min_version,
             legacy_hd_seed,
             mnemonic_hd_chain,
-            bip39_mnemonic,
+            mnemonic: bip39_mnemonic.map(WalletMnemonic::Phrase),
             network_info,
             orchard_note_commitment_tree,
             orderposnext,
@@ -139,6 +139,12 @@ impl ZcashdWallet {
             witnesscachesize,
         }
     }
+
+    pub(crate) fn with_parsed_mnemonic(mut self, mnemonic: Option<WalletMnemonic>) -> Self {
+        self.mnemonic = mnemonic;
+        self
+    }
+
     pub fn address_names(&self) -> &HashMap<Address, String> {
         &self.address_names
     }
@@ -195,13 +201,16 @@ impl ZcashdWallet {
     /// The wallet's BIP-39 mnemonic, present only for wallets created or
     /// upgraded by zcashd v4.7.0 or later.
     pub fn bip39_mnemonic(&self) -> Option<&Bip39Mnemonic> {
-        self.bip39_mnemonic.as_ref()
+        self.mnemonic.as_ref().map(|mnemonic| match mnemonic {
+            WalletMnemonic::Phrase(phrase) => phrase,
+            WalletMnemonic::Seed(seed) => seed.mnemonic(),
+        })
     }
 
     /// The wallet's BIP-39 mnemonic, together with the seed and seed
     /// fingerprint derived from its phrase.
     ///
-    /// Returns `Ok(None)` when the wallet records no mnemonic. zcashd records
+    /// Returns `Ok(None)` when the wallet has no available mnemonic. zcashd records
     /// a mnemonic only in wallets that zcashd v4.7.0 or later created or
     /// upgraded. Returns an error when the phrase does not parse in its recorded
     /// language (see [`MnemonicSeed::from_mnemonic`]), or when the wallet's
@@ -209,7 +218,7 @@ impl ZcashdWallet {
     /// the derived one ([`MnemonicSeedError::FingerprintMismatch`]).
     pub fn mnemonic_seed(&self) -> Result<Option<MnemonicSeed>, MnemonicSeedError> {
         mnemonic_seed::recorded_mnemonic_seed(
-            self.bip39_mnemonic(),
+            self.mnemonic.as_ref(),
             self.mnemonic_hd_chain().map(MnemonicHDChain::seed_fp),
         )
     }

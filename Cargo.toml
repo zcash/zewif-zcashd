@@ -48,4 +48,5 @@ bs58 = { version = "0.5.1", features = ["check"] }
 bech32 = "0.12"
 
 [dev-dependencies]
+getrandom = "0.4"
 hex = "0.4.3"

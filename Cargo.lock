@@ -1971,6 +1971,7 @@ dependencies = [
  "byteorder",
  "cbc",
  "chrono",
+ "getrandom 0.4.3",
  "hex",
  "incrementalmerkletree",
  "orchard",

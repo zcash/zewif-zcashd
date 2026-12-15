@@ -11,9 +11,10 @@ and this library adheres to Rust's notion of
 - `ZcashdWallet::mnemonic_seed`, which returns the wallet's recorded mnemonic
   together with the seed and ZIP 32 seed fingerprint derived from its phrase,
   as a `zcashd_wallet::MnemonicSeed`. It returns
-  `zcashd_wallet::MnemonicSeedError` when the phrase does not parse in its
-  recorded language, or when the wallet's mnemonic HD chain record stores a
-  different fingerprint.
+  `zcashd_wallet::MnemonicSeedError` when the wallet's mnemonic HD chain
+  record stores a different fingerprint.
+- `Error::InvalidMnemonic`, which parsing returns when a plaintext or
+  decrypted mnemonic phrase is invalid in its recorded language.
 - `Error::MnemonicFingerprintMismatch`, which parsing returns when a
   `mnemonicphrase` or `cmnemonicphrase` record is not keyed by the
   fingerprint of the seed its phrase derives. zcashd rejects such a record
@@ -88,10 +89,8 @@ and this library adheres to Rust's notion of
   derivation the legacy account's viewing key does not reproduce.
 - The exported mnemonic seed's fingerprint is now derived from the wallet's
   recorded mnemonic phrase, which is validated against the wordlist of its
-  recorded language. `migrate_to_zewif` fails when the phrase does not parse,
-  when its language has no BIP-39 wordlist, or when the wallet's mnemonic HD
-  chain record stores a different fingerprint. Previously the fingerprint was
-  read from the mnemonic HD chain record without a check.
+  recorded language when the wallet is parsed. `migrate_to_zewif` fails when
+  the wallet's mnemonic HD chain record stores a different fingerprint.
 - Transparent addresses now carry their public keys whenever the wallet
   holds them, not only for watch-only imports. The public key is the
   transparent key's viewing half; a viewing-only import (which strips the

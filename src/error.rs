@@ -5,7 +5,8 @@ use crate::{
     migrate::MigrateError,
     parser::ParseError,
     zcashd_wallet::{
-        ClientVersion, DecryptionError, sapling::SaplingZPaymentAddress, transparent::ScriptId,
+        ClientVersion, DecryptionError, MnemonicSeedError, sapling::SaplingZPaymentAddress,
+        transparent::ScriptId,
     },
 };
 
@@ -114,6 +115,14 @@ pub enum Error {
     /// its record is stored under, indicating a corrupt record.
     #[error("decrypted {keyname} record is corrupt: it does not derive its stored key")]
     CorruptedEncryptedKey { keyname: &'static str },
+
+    /// A mnemonic phrase record does not contain a valid BIP-39 mnemonic.
+    #[error("invalid {keyname} record: {source}")]
+    InvalidMnemonic {
+        keyname: &'static str,
+        #[source]
+        source: MnemonicSeedError,
+    },
 
     /// A mnemonic phrase record is stored under a key that is not the ZIP 32
     /// fingerprint of the seed its phrase derives. zcashd rejects such a
