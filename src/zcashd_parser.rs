@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
 };
+use zcash_protocol::consensus::NetworkType;
 use zeroize::Zeroizing;
 use zewif::{
     Bip39Mnemonic, Data, LegacySeed, Network, SeedFingerprint, TxId,
@@ -13,7 +14,9 @@ use zewif::{
 };
 
 use crate::{
-    DBValue, Error, ZcashdDump, ZcashdWallet, parse,
+    DBValue, Error, ZcashdDump, ZcashdWallet,
+    migrate::primitives::address_network_from_zewif,
+    parse,
     parser::prelude::*,
     zcashd_dump::DBKey,
     zcashd_wallet::{
@@ -342,7 +345,8 @@ impl<'a> ZcashdParser<'a> {
         // unifiedfvk
 
         // unifiedaddrmeta
-        let unified_accounts = self.parse_unified_accounts()?;
+        let unified_accounts =
+            self.parse_unified_accounts(address_network_from_zewif(network_info.network()))?;
 
         // **mnemonicphrase**
         let mnemonic_phrase = self.parse_mnemonic_phrase(master_key)?;
@@ -769,7 +773,7 @@ impl<'a> ZcashdParser<'a> {
         Ok(send_recipients)
     }
 
-    fn parse_unified_accounts(&self) -> Result<UnifiedAccounts, Error> {
+    fn parse_unified_accounts(&self, wallet_network: NetworkType) -> Result<UnifiedAccounts, Error> {
         // zcashd writes the three record families separately, so each is
         // read whether or not the others are present.
         let address_metadata_records = self
@@ -819,6 +823,12 @@ impl<'a> ZcashdParser<'a> {
                 DecodedUfvk,
                 "UnifiedFullViewingKey value"
             )?;
+            if fvk.network != wallet_network {
+                return Err(Error::UfvkNetworkMismatch {
+                    expected: wallet_network,
+                    actual: fvk.network,
+                });
+            }
             if key_id != fvk.fingerprint() {
                 return Err(Error::UfvkFingerprintMismatch);
             }
@@ -1567,6 +1577,19 @@ mod tests {
         ZcashdDump::from_bdb_dump(&bdb, true).expect("from_bdb_dump")
     }
 
+    fn minimal_pre_v5_wallet_records() -> Vec<(Data, Data)> {
+        let version = pre_v5().version().to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let (pubkey, _) = wkey_record([0x07; 32], [0x07; 32]);
+        vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
+        ]
+    }
+
     #[test]
     fn sapling_change_keys_get_coverage_from_retained_accounts() {
         use zcash_address::ToAddress;
@@ -1594,16 +1617,7 @@ mod tests {
                 .to_bytes()
         });
 
-        let version = pre_v5().version().to_le_bytes();
-        let mut bestblock = version.to_vec();
-        bestblock.push(0); // Empty block locator.
-        let (pubkey, _) = wkey_record([0x07; 32], [0x07; 32]);
-        let wallet_records = vec![
-            (make_bdb_key("version", &[]), Data::from_slice(&version)),
-            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
-            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
-            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
-        ];
+        let wallet_records = minimal_pre_v5_wallet_records();
         let ufvk_encoding = usk
             .to_unified_full_viewing_key()
             .encode(&TestNetwork)
@@ -2167,7 +2181,6 @@ mod tests {
     #[test]
     fn unifiedfvk_is_parsed_without_its_metadata_records() {
         use zcash_address::unified::{Encoding, Ufvk};
-        use zcash_protocol::consensus::NetworkType;
 
         let ufvk =
             UnifiedSpendingKey::from_seed(&TestNetwork, &[0u8; 32], ::zip32::AccountId::ZERO)
@@ -2178,14 +2191,16 @@ mod tests {
 
         // IDs in wallet.dat byte order, from hashing the CompactSize-prefixed
         // encodings with Python's hashlib.blake2b using zcashd's parameters.
-        for (network, fingerprint, uppercase_hash) in [
+        for (network, network_info, fingerprint, uppercase_hash) in [
             (
                 NetworkType::Test,
+                b"\x05Zcash\x04test".as_slice(),
                 TESTNET_UFVK_FINGERPRINT_HEX,
                 "906f5977b2624827796631800cfac7500fe23c3ec52e19431bf208c6b6bc7bd5",
             ),
             (
                 NetworkType::Regtest,
+                b"\x05Zcash\x07regtest".as_slice(),
                 "ad26eaeccb36fb2211447ce7ed5f8ec5b9d1a3cb8180e902a32ad7e43382fcdf",
                 "51aeb9c32a29290fe1947dc513e924803b7c92dc0ad3aca1a6b7a8e5bff6e1f4",
             ),
@@ -2198,34 +2213,75 @@ mod tests {
                 let mut value = Vec::new();
                 zcash_encoding::Vector::write_bytes(&mut value, stored_encoding.as_bytes())
                     .unwrap();
-                dump_with_records(vec![(
-                    make_bdb_key("unifiedfvk", id),
-                    Data::from_slice(&value),
-                )])
+                let mut records = minimal_pre_v5_wallet_records();
+                records.extend([
+                    (
+                        make_bdb_key("networkinfo", &[]),
+                        Data::from_slice(network_info),
+                    ),
+                    (make_bdb_key("unifiedfvk", id), Data::from_slice(&value)),
+                ]);
+                dump_with_records(records)
             };
 
             // Both spellings decode to the same key and have the same ID.
             for stored_encoding in [&encoding, &uppercase_encoding] {
                 let dump = dump_keyed_by(stored_encoding, &fingerprint);
-                let parser = ZcashdParser::new(&dump, ParseOptions::new());
-                let accounts = parser.parse_unified_accounts().expect("parses");
+                let (wallet, unparsed) = ZcashdParser::parse_dump(&dump, true).expect("parses");
+                let accounts = wallet.unified_accounts();
                 assert_eq!(accounts.full_viewing_keys.len(), 1);
                 let key_id = UfvkFingerprint::from_bytes(&fingerprint).unwrap();
                 let key = &accounts.full_viewing_keys[&key_id];
                 assert_eq!(key.encode(&TestNetwork).unwrap(), testnet_encoding);
                 assert!(accounts.account_metadata.is_empty());
                 assert!(accounts.address_metadata.is_empty());
-                assert!(parser.unparsed_keys.borrow().is_empty());
+                assert!(unparsed.is_empty());
             }
 
             let dump = dump_keyed_by(&uppercase_encoding, &uppercase_hash);
             let parser = ZcashdParser::new(&dump, ParseOptions::new());
             assert!(matches!(
-                parser.parse_unified_accounts(),
+                parser.parse(),
                 Err(Error::UfvkFingerprintMismatch)
             ));
             assert_eq!(parser.unparsed_keys.borrow().len(), 1);
         }
+    }
+
+    #[test]
+    fn unifiedfvk_with_valid_fingerprint_on_the_wrong_network_is_rejected() {
+        let testnet_encoding =
+            UnifiedSpendingKey::from_seed(&TestNetwork, &[0u8; 32], ::zip32::AccountId::ZERO)
+                .expect("the test seed derives a spending key")
+                .to_unified_full_viewing_key()
+                .encode(&TestNetwork)
+                .expect("the UFVK encodes");
+        let mut ufvk_value = Vec::new();
+        zcash_encoding::Vector::write_bytes(&mut ufvk_value, testnet_encoding.as_bytes()).unwrap();
+        let fingerprint = hex::decode(TESTNET_UFVK_FINGERPRINT_HEX).unwrap();
+        let mut records = minimal_pre_v5_wallet_records();
+        records.extend([
+            (
+                make_bdb_key("networkinfo", &[]),
+                Data::from_slice(b"\x05Zcash\x04main"),
+            ),
+            (
+                make_bdb_key("unifiedfvk", &fingerprint),
+                Data::from_slice(&ufvk_value),
+            ),
+        ]);
+
+        let dump = dump_with_records(records);
+        assert!(matches!(
+            ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new().fallback_network(Network::Testnet)
+            ),
+            Err(Error::UfvkNetworkMismatch {
+                expected: NetworkType::Main,
+                actual: NetworkType::Test,
+            })
+        ));
     }
 
     /// Verifies `parse_cscripts` plumbs BDB records all the way through to a

@@ -1,3 +1,4 @@
+use zcash_protocol::consensus::NetworkType;
 use zewif::{TxId, sapling::SaplingIncomingViewingKey};
 
 use crate::{
@@ -68,6 +69,13 @@ pub enum Error {
     /// A `unifiedfvk` record is stored under a key that does not match its UFVK.
     #[error("unifiedfvk record is corrupt: its key does not match its UFVK fingerprint")]
     UfvkFingerprintMismatch,
+
+    /// A `unifiedfvk` record encodes a key for a different network than the wallet's.
+    #[error("unifiedfvk record encodes a key for {actual:?}, but the wallet is on {expected:?}")]
+    UfvkNetworkMismatch {
+        expected: NetworkType,
+        actual: NetworkType,
+    },
 
     /// The `hdseed` record's payload was not exactly 32 bytes.
     #[error("legacy HD seed must be exactly 32 bytes")]

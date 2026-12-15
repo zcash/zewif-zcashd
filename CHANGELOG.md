@@ -30,6 +30,8 @@ and this library adheres to Rust's notion of
 - `Error::UfvkFingerprintMismatch`, which parsing returns when a `unifiedfvk`
   record is not keyed by the zcashd fingerprint of the key's canonical
   encoding.
+- `Error::UfvkNetworkMismatch`, which parsing returns when a `unifiedfvk`
+  record's key is encoded for a different network than the wallet's.
 
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own

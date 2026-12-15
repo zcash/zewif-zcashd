@@ -406,7 +406,7 @@ impl Parse for ::sapling::zip32::ExtendedSpendingKey {
 
 pub(crate) struct DecodedUfvk {
     pub key: UnifiedFullViewingKey,
-    network: NetworkType,
+    pub network: NetworkType,
     container: Ufvk,
 }
 
