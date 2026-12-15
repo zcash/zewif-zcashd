@@ -281,7 +281,7 @@ pub(crate) fn build_accounts(
         accounts.push(account);
     }
 
-    // View-only Sapling keys (`z_importviewingkey`): one account per
+    // View-only Sapling keys: one account per
     // extended full viewing key, so that an importer can represent the key.
     // A viewing key that a stored spending key, an account or another
     // viewing key already scans with gets none.
@@ -309,7 +309,7 @@ pub(crate) fn build_accounts(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
         account.set_name(format!("zcashd sapling viewing key {i}"));
-        // zcashd records no derivation for an imported viewing key.
+        // A view-only account has no exported spending derivation.
         account.set_key_source(KeySource::Imported);
         account.set_provenance(ZCASHD_SAPLING_VIEWING_KEY_PROVENANCE);
         account.set_purpose(AccountPurpose::ViewOnly);

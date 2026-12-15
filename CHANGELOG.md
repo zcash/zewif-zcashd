@@ -36,8 +36,10 @@ and this library adheres to Rust's notion of
   Previously legacy Sapling keys traveled only in the secret store, so a
   viewing-only importer had no account under which to represent them.
 - `migrate_to_zewif` now exports each view-only Sapling extended full viewing
-  key (zcashd `z_importviewingkey`) as its own account, with provenance
+  key as its own account, with provenance
   `zcashd_sapling_viewing_key`, key source `Imported` and purpose `ViewOnly`.
+  This includes keys imported with `z_importviewingkey` and plaintext viewing
+  keys from `csapzkey` records when the encrypted spending keys are skipped.
   A viewing key gets no account when the wallet also holds its spending key,
   when an account already scans with its incoming viewing key, or when it is
   the internal (change) key of another view-only key. Previously

@@ -1,3 +1,4 @@
+use ::sapling::zip32::ExtendedFullViewingKey;
 use hex::ToHex as _;
 use secrecy::SecretVec;
 use sha2::{Digest, Sha256};
@@ -52,7 +53,8 @@ pub enum EncryptedKeyPolicy {
     /// wallet is simply unused.
     Decrypt(SecretVec<u8>),
 
-    /// Skip any encrypted key material, migrating only the plaintext records.
+    /// Skip any encrypted key material, retaining the plaintext portions of
+    /// the wallet.
     /// For a caller who has lost their passphrase but still wants to recover
     /// everything the wallet holds in the clear (viewing keys, addresses,
     /// transactions, and any plaintext seeds).
@@ -300,11 +302,11 @@ impl<'a> ZcashdParser<'a> {
         // sapzaddr
         let sapling_z_addresses = self.parse_sapling_z_addresses()?;
 
-        // sapextfvk
-        let sapling_extended_full_viewing_keys = self.parse_sapling_extended_full_viewing_keys()?;
-
-        // sapzkey
+        // sapzkey, csapzkey
         let sapling_keys = self.parse_sapling_keys(master_key)?;
+
+        // sapextfvk and the plaintext viewing keys of skipped csapzkey records
+        let sapling_extended_full_viewing_keys = self.parse_sapling_extended_full_viewing_keys()?;
 
         // tx
         let transactions = self.parse_transactions(self.strict)?;
@@ -586,7 +588,7 @@ impl<'a> ZcashdParser<'a> {
                 return match master_key {
                     Some(master_key) => self.parse_encrypted_sapling_keys(master_key),
                     None => {
-                        self.skip_or_reject_encrypted(&["csapzkey", "sapzkeymeta"])?;
+                        self.skip_or_reject_encrypted(&["sapzkeymeta"])?;
                         Ok(SaplingKeys::new(keys_map))
                     }
                 };
@@ -627,12 +629,12 @@ impl<'a> ZcashdParser<'a> {
 
     fn parse_sapling_extended_full_viewing_keys(
         &self,
-    ) -> Result<HashMap<SaplingIncomingViewingKey, ::sapling::zip32::ExtendedFullViewingKey>, Error> {
+    ) -> Result<HashMap<SaplingIncomingViewingKey, ExtendedFullViewingKey>, Error> {
         let mut viewing_keys = HashMap::new();
         for (key, value) in self.dump.records_for_keyname_or_empty("sapextfvk")? {
             let extfvk = parse!(
                 buf = &key.data,
-                ::sapling::zip32::ExtendedFullViewingKey,
+                ExtendedFullViewingKey,
                 "sapextfvk extended full viewing key"
             )?;
             // zcashd writes a single byte `'1'` (0x31) and treats any other
@@ -643,18 +645,23 @@ impl<'a> ZcashdParser<'a> {
             if marker != b'1' {
                 return Err(Error::UnexpectedSapExtFvkMarker(marker));
             }
-            let ivk = SaplingIncomingViewingKey::new(
-                extfvk
-                    .to_diversifiable_full_viewing_key()
-                    .to_ivk(::zip32::Scope::External)
-                    .to_repr(),
-            );
-            if viewing_keys.contains_key(&ivk) {
+            let ivk = sapling_extfvk_ivk(&extfvk);
+            if viewing_keys.insert(ivk, extfvk).is_some() {
                 return Err(Error::DuplicateSaplingExtFvk { ivk });
             }
-            viewing_keys.insert(ivk, extfvk);
 
             self.mark_key_parsed(&key);
+        }
+        if self.skip_encrypted() {
+            for (key, value) in self.dump.records_for_keyname_or_empty("csapzkey")? {
+                let (ivk, extfvk) =
+                    parse_csapzkey_viewing_key(&key, &mut Parser::new(value.as_data()))?;
+                if viewing_keys.get(&ivk).is_some_and(|prior| prior != &extfvk) {
+                    return Err(Error::DuplicateSaplingExtFvk { ivk });
+                }
+                viewing_keys.insert(ivk, extfvk);
+                self.mark_key_parsed(&key);
+            }
         }
         Ok(viewing_keys)
     }
@@ -1208,15 +1215,8 @@ impl<'a> ZcashdParser<'a> {
     fn parse_encrypted_sapling_keys(&self, master_key: &[u8; 32]) -> Result<SaplingKeys, Error> {
         let mut keys_map = HashMap::new();
         for (key, value) in self.dump.records_for_keyname("csapzkey")? {
-            let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "ivk")?;
-            // The value is the extended full viewing key followed by the
-            // encrypted extended spending key.
             let mut p = Parser::new(value.as_data());
-            let extfvk = parse!(
-                &mut p,
-                ::sapling::zip32::ExtendedFullViewingKey,
-                "csapzkey extfvk"
-            )?;
+            let (ivk, extfvk) = parse_csapzkey_viewing_key(&key, &mut p)?;
             let ciphertext = parse!(&mut p, Data, "csapzkey ciphertext")?;
 
             let metakey = DBKey::new("sapzkeymeta", &key.data);
@@ -1237,7 +1237,7 @@ impl<'a> ZcashdParser<'a> {
             // `DecryptSaplingSpendingKey` check).
             #[allow(deprecated)]
             let derived_extfvk = extsk.to_extended_full_viewing_key();
-            if extfvk_bytes(&derived_extfvk) != extfvk_bytes(&extfvk) {
+            if derived_extfvk != extfvk {
                 return Err(Error::CorruptedEncryptedKey {
                     keyname: "csapzkey",
                 });
@@ -1253,6 +1253,29 @@ impl<'a> ZcashdParser<'a> {
     }
 }
 
+fn sapling_extfvk_ivk(extfvk: &ExtendedFullViewingKey) -> SaplingIncomingViewingKey {
+    SaplingIncomingViewingKey::new(
+        extfvk
+            .to_diversifiable_full_viewing_key()
+            .to_ivk(::zip32::Scope::External)
+            .to_repr(),
+    )
+}
+
+/// Read the plaintext prefix of a `csapzkey` value, leaving the parser
+/// positioned at the encrypted extended spending key.
+fn parse_csapzkey_viewing_key(
+    key: &DBKey,
+    value: &mut Parser<'_>,
+) -> Result<(SaplingIncomingViewingKey, ExtendedFullViewingKey), Error> {
+    let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "csapzkey ivk")?;
+    let extfvk = parse!(value, ExtendedFullViewingKey, "csapzkey extfvk")?;
+    if sapling_extfvk_ivk(&extfvk) != ivk {
+        return Err(Error::SaplingViewingKeyMismatch);
+    }
+    Ok((ivk, extfvk))
+}
+
 /// Double SHA-256, as used by `zcashd` to derive the AES IV for an encrypted
 /// transparent key from its public key (`CPubKey::GetHash`).
 fn sha256d(bytes: &[u8]) -> [u8; 32] {
@@ -1262,7 +1285,7 @@ fn sha256d(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// The 169-byte ZIP-32 serialization of a Sapling extended full viewing key.
-fn extfvk_bytes(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> Vec<u8> {
+fn extfvk_bytes(extfvk: &ExtendedFullViewingKey) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(169);
     extfvk
         .write(&mut bytes)
@@ -1275,7 +1298,7 @@ fn extfvk_bytes(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> Vec<u8> {
 /// (`SaplingFullViewingKey::GetFingerprint`). It is BLAKE2b-256 of the 96-byte
 /// full viewing key (bytes `[41..137]` of the 169-byte extended FVK
 /// serialization) personalized with `ZcashSaplingFVFP`.
-fn sapling_fvk_fingerprint(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> [u8; 32] {
+fn sapling_fvk_fingerprint(extfvk: &ExtendedFullViewingKey) -> [u8; 32] {
     let fvk = &extfvk_bytes(extfvk)[41..137];
     let hash = blake2b_simd::Params::new()
         .hash_length(32)
@@ -1394,6 +1417,47 @@ mod tests {
         );
 
         assert_eq!(parsed_ivk, expected_ivk);
+    }
+
+    #[test]
+    fn skipped_csapzkey_merges_with_its_sapextfvk() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let bytes = extfvk_bytes(&extfvk);
+        let ivk = sapling_extfvk_ivk(&extfvk);
+        let dump = dump_with_records(vec![
+            (make_bdb_key("sapextfvk", &bytes), Data::from_slice(b"1")),
+            (make_bdb_key("csapzkey", ivk.as_bytes()), Data::from_slice(&bytes)),
+        ]);
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
+
+        let keys = parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        assert_eq!(keys, HashMap::from([(ivk, extfvk)]));
+        assert!(parser.unparsed_keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn skipped_csapzkey_rejects_a_mismatched_ivk() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let dump = dump_with_records(vec![(
+            make_bdb_key("csapzkey", &[0; 32]),
+            Data::from_slice(&extfvk_bytes(&extfvk)),
+        )]);
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
+
+        assert!(matches!(
+            parser.parse_sapling_extended_full_viewing_keys(),
+            Err(Error::SaplingViewingKeyMismatch)
+        ));
     }
 
     /// Serializes a BDB key as a length-prefixed keyname followed by raw key

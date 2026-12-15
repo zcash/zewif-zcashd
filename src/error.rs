@@ -48,9 +48,13 @@ pub enum Error {
     #[error("unexpected sapextfvk marker byte: {0:#04x} (expected 0x31)")]
     UnexpectedSapExtFvkMarker(u8),
 
-    /// Two `sapextfvk` records decode to the same incoming viewing key.
-    #[error("duplicate sapextfvk record for ivk {ivk:?}")]
+    /// Two distinct Sapling extended full viewing keys have the same incoming viewing key.
+    #[error("conflicting Sapling extended full viewing keys for IVK {ivk:?}")]
     DuplicateSaplingExtFvk { ivk: SaplingIncomingViewingKey },
+
+    /// The plaintext viewing key in a `csapzkey` record does not derive the record's IVK.
+    #[error("csapzkey record is corrupt: its full viewing key does not derive its stored IVK")]
+    SaplingViewingKeyMismatch,
 
     /// A `unifiedaddrmeta` record's value was not the expected zero.
     #[error("unexpected value for UnifiedAddressMetadata: {0:#010x}")]

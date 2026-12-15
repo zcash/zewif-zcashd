@@ -261,8 +261,7 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
     let network = wallet.network();
     // Route each address to the account whose Sapling viewing key views it,
     // with that key's scope. An address that no account views falls back to
-    // the legacy account as foreign material: one whose key is held only in
-    // an encrypted record that was skipped, for instance.
+    // the legacy account as foreign material.
     let route = |ivk: &zewif::sapling::SaplingIncomingViewingKey| -> (usize, KeyScope) {
         accounts
             .sapling_routes
@@ -318,8 +317,8 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
         emitted.insert(ivk);
     }
 
-    // View-only extended FVKs imported with `addDefaultAddress=false` have no
-    // companion `sapzaddr`; recover the canonical default address.
+    // Recover the canonical default address for a view-only key without a
+    // companion `sapzaddr`.
     for (ivk, extfvk) in wallet.sapling_extended_full_viewing_keys() {
         if !emitted.insert(*ivk) {
             continue;

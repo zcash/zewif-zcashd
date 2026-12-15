@@ -226,11 +226,9 @@ impl ZcashdWallet {
         self.orderposnext
     }
 
-    /// Sapling Extended Full Viewing Keys imported via the
-    /// `z_importviewingkey` RPC and stored under the `sapextfvk` BDB key,
-    /// keyed by the Incoming Viewing Key derived from each EFVK. Entries here
-    /// represent view-only Sapling keys: the wallet can detect transactions
-    /// against the corresponding addresses but cannot spend from them.
+    /// Sapling extended full viewing keys from `sapextfvk` records and from
+    /// the plaintext portion of skipped `csapzkey` records, keyed by their
+    /// incoming viewing keys.
     pub fn sapling_extended_full_viewing_keys(
         &self,
     ) -> &HashMap<SaplingIncomingViewingKey, ::sapling::zip32::ExtendedFullViewingKey> {

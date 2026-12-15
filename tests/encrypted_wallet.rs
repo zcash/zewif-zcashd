@@ -16,7 +16,7 @@
 mod common;
 
 use common::require_fixture_dump;
-use zewif::BlockHeight;
+use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, ProtocolAddress};
 use zewif_zcashd::{
     EncryptedKeyPolicy, Error, SecretVec, ZcashdDump, ZcashdParser, ZcashdWallet, migrate_to_zewif,
 };
@@ -33,6 +33,8 @@ const T_SCALAR_HEX: &str = "42c5ae019ceae4e57ae3013d1c72855af3ef950179178715537f
 // The 169-byte serialization of the Sapling extended spending key for
 // zregtestsapling1l5gx43wk23sg0da5u0xrzacaz0l67ppvhgt26sccnjtfvzev4dj0nyk8qspmrq0lpzn7y82t6ch.
 const Z_EXTSK_HEX: &str = "0494d0622e0000008095ce657732206728f9e413c1c87770dd83f187043c418d4c9ccbb5be14bf65b986ee8f9ab4eb591c88e8e148eaad09aaabeccc4a8a2a89d231cb00fb7d80710bcb61db3e4c7e6f4938fd2c191394942ac183aff21d08e81bceba874c2ba2450b0035322cbe40c65341cca4e7149913895d73ddb7fa8b72a13dee1722cd27e0918621346cd256cebbd5ac01431ab45591da04bddbc9276cb867a9e9a96a83ecbc";
+const Z_ADDR: &str =
+    "zregtestsapling1l5gx43wk23sg0da5u0xrzacaz0l67ppvhgt26sccnjtfvzev4dj0nyk8qspmrq0lpzn7y82t6ch";
 
 /// Parse the encrypted fixture's dump under the given policy.
 fn parse_encrypted(dump: &ZcashdDump, policy: EncryptedKeyPolicy) -> Result<ZcashdWallet, Error> {
@@ -154,11 +156,8 @@ fn reject_mode_reports_an_encrypted_wallet() {
     }
 }
 
-/// Skip mode: no passphrase, so the encrypted spending keys are omitted and
-/// only the plaintext records are migrated. Parsing must succeed with the
-/// encrypted key sets empty (in contrast to decrypt mode, which recovers them).
 #[test]
-fn skip_mode_omits_encrypted_keys() {
+fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
     let dump = require_fixture_dump!(ENCRYPTED_FIXTURE);
 
     let wallet = parse_encrypted(dump, EncryptedKeyPolicy::Skip)
@@ -175,9 +174,54 @@ fn skip_mode_omits_encrypted_keys() {
         "the encrypted Sapling key is skipped"
     );
 
-    // Migration still succeeds on the plaintext remainder.
-    migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None)
+    let document = migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None)
         .expect("migrates the plaintext remainder");
+    let accounts = document.wallets()[0].accounts();
+    let mut sapling_accounts = accounts.iter().filter_map(|account| {
+        let AccountViewingKey::SaplingExtFvk(extfvk) = account.viewing_key() else {
+            return None;
+        };
+        Some((account, extfvk))
+    });
+    let (account, extfvk) = sapling_accounts
+        .next()
+        .expect("the Sapling viewing account");
+    assert!(sapling_accounts.next().is_none());
+    assert_eq!(account.purpose(), Some(AccountPurpose::ViewOnly));
+
+    let expected =
+        sapling::zip32::ExtendedSpendingKey::from_bytes(&hex::decode(Z_EXTSK_HEX).unwrap())
+            .expect("the fixture spending key is valid");
+    #[allow(deprecated)]
+    let expected = expected.to_extended_full_viewing_key();
+    assert_eq!(
+        extfvk.encoding(),
+        zcash_keys::encoding::encode_extended_full_viewing_key(
+            zcash_keys::constants::regtest::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
+            &expected,
+        )
+    );
+
+    let mut sapling_addresses = accounts.iter().flat_map(|owner| {
+        owner.addresses().iter().filter_map(move |address| {
+            let ProtocolAddress::Sapling(sapling) = address.address() else {
+                return None;
+            };
+            Some((owner, address, sapling))
+        })
+    });
+    let (owner, address, sapling) = sapling_addresses.next().expect("the Sapling address");
+    assert!(std::ptr::eq(owner, account));
+    assert_eq!(address.scope(), Some(KeyScope::External));
+    assert_eq!(sapling.address(), Z_ADDR);
+    assert!(sapling_addresses.next().is_none());
+    if let Some(secrets) = document.secrets() {
+        let zewif::Secrets::Plain(store) = secrets else {
+            panic!("migration exports a plaintext secret store");
+        };
+        assert!(store.sapling_keys().is_empty());
+        assert!(store.transparent_keys().is_empty());
+    }
 }
 
 #[test]
