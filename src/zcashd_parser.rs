@@ -6,7 +6,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
 };
-use zcash_keys::keys::UnifiedFullViewingKey;
 use zeroize::Zeroizing;
 use zewif::{
     Bip39Mnemonic, Data, LegacySeed, Network, SeedFingerprint, TxId,
@@ -18,10 +17,10 @@ use crate::{
     parser::prelude::*,
     zcashd_dump::DBKey,
     zcashd_wallet::{
-        Address, BlockLocator, ClientVersion, DecryptionError, KeyMetadata, MasterKeyParams,
-        MnemonicHDChain, MnemonicSeed, NetworkInfo, RecipientAddress, RecipientMapping, UfvkFingerprint,
-        UnifiedAccountMetadata, UnifiedAccounts, UnifiedAddressMetadata, WalletMnemonic,
-        decrypt_master_key, decrypt_secret,
+        Address, BlockLocator, ClientVersion, DecodedUfvk, DecryptionError, KeyMetadata,
+        MasterKeyParams, MnemonicHDChain, MnemonicSeed, NetworkInfo, RecipientAddress,
+        RecipientMapping, UfvkFingerprint, UnifiedAccountMetadata, UnifiedAccounts,
+        UnifiedAddressMetadata, WalletMnemonic, decrypt_master_key, decrypt_secret,
         orchard::OrchardNoteCommitmentTree,
         sapling::{SaplingKey, SaplingKeys, SaplingZPaymentAddress},
         sprout::{SproutKeys, SproutPaymentAddress, SproutSpendingKey},
@@ -817,10 +816,13 @@ impl<'a> ZcashdParser<'a> {
             )?;
             let fvk = parse!(
                 buf = value.as_data(),
-                UnifiedFullViewingKey,
+                DecodedUfvk,
                 "UnifiedFullViewingKey value"
             )?;
-            full_viewing_keys.insert(key_id, fvk);
+            if key_id != fvk.fingerprint() {
+                return Err(Error::UfvkFingerprintMismatch);
+            }
+            full_viewing_keys.insert(key_id, fvk.key);
             self.mark_key_parsed(&key);
         }
 
@@ -2164,41 +2166,67 @@ mod tests {
     /// leaves behind when it is interrupted while creating its first account.
     #[test]
     fn unifiedfvk_is_parsed_without_its_metadata_records() {
-        let ufvk = UnifiedSpendingKey::from_seed(
-            &TestNetwork,
-            &[0u8; 32],
-            ::zip32::AccountId::ZERO,
-        )
-        .expect("the test seed derives a spending key")
-        .to_unified_full_viewing_key();
-        let encoding = ufvk.encode(&TestNetwork).expect("the UFVK encodes");
-        let fingerprint = [0x11u8; 32];
-        // A string longer than 252 bytes has a three-byte length prefix.
-        let length = u16::try_from(encoding.len()).expect("a UFVK encoding fits in 16 bits");
-        let mut value = vec![COMPACT_SIZE_U16_MARKER];
-        value.extend_from_slice(&length.to_le_bytes());
-        value.extend_from_slice(encoding.as_bytes());
-        let dump = dump_with_records(vec![(
-            make_bdb_key("unifiedfvk", &fingerprint),
-            Data::from_slice(&value),
-        )]);
+        use zcash_address::unified::{Encoding, Ufvk};
+        use zcash_protocol::consensus::NetworkType;
 
-        let parser = ZcashdParser::new(&dump, ParseOptions::new());
-        let accounts = parser.parse_unified_accounts().expect("parses");
-        assert_eq!(
-            accounts
-                .full_viewing_keys
-                .iter()
-                .map(|(fp, key)| (fp.to_hex(), key.encode(&TestNetwork).expect("encodes")))
-                .collect::<Vec<_>>(),
-            [(hex::encode(fingerprint), encoding)]
-        );
-        assert!(accounts.account_metadata.is_empty());
-        assert!(accounts.address_metadata.is_empty());
+        let ufvk =
+            UnifiedSpendingKey::from_seed(&TestNetwork, &[0u8; 32], ::zip32::AccountId::ZERO)
+                .expect("the test seed derives a spending key")
+                .to_unified_full_viewing_key();
+        let testnet_encoding = ufvk.encode(&TestNetwork).expect("the UFVK encodes");
+        let (_, _, container) = Ufvk::decode(&testnet_encoding).unwrap();
+
+        // IDs in wallet.dat byte order, from hashing the CompactSize-prefixed
+        // encodings with Python's hashlib.blake2b using zcashd's parameters.
+        for (network, fingerprint, uppercase_hash) in [
+            (
+                NetworkType::Test,
+                TESTNET_UFVK_FINGERPRINT_HEX,
+                "906f5977b2624827796631800cfac7500fe23c3ec52e19431bf208c6b6bc7bd5",
+            ),
+            (
+                NetworkType::Regtest,
+                "ad26eaeccb36fb2211447ce7ed5f8ec5b9d1a3cb8180e902a32ad7e43382fcdf",
+                "51aeb9c32a29290fe1947dc513e924803b7c92dc0ad3aca1a6b7a8e5bff6e1f4",
+            ),
+        ] {
+            let encoding = container.encode(&network);
+            let uppercase_encoding = encoding.to_ascii_uppercase();
+            let fingerprint = hex::decode(fingerprint).unwrap();
+            let uppercase_hash = hex::decode(uppercase_hash).unwrap();
+            let dump_keyed_by = |stored_encoding: &str, id: &[u8]| {
+                let mut value = Vec::new();
+                zcash_encoding::Vector::write_bytes(&mut value, stored_encoding.as_bytes())
+                    .unwrap();
+                dump_with_records(vec![(
+                    make_bdb_key("unifiedfvk", id),
+                    Data::from_slice(&value),
+                )])
+            };
+
+            // Both spellings decode to the same key and have the same ID.
+            for stored_encoding in [&encoding, &uppercase_encoding] {
+                let dump = dump_keyed_by(stored_encoding, &fingerprint);
+                let parser = ZcashdParser::new(&dump, ParseOptions::new());
+                let accounts = parser.parse_unified_accounts().expect("parses");
+                assert_eq!(accounts.full_viewing_keys.len(), 1);
+                let key_id = UfvkFingerprint::from_bytes(&fingerprint).unwrap();
+                let key = &accounts.full_viewing_keys[&key_id];
+                assert_eq!(key.encode(&TestNetwork).unwrap(), testnet_encoding);
+                assert!(accounts.account_metadata.is_empty());
+                assert!(accounts.address_metadata.is_empty());
+                assert!(parser.unparsed_keys.borrow().is_empty());
+            }
+
+            let dump = dump_keyed_by(&uppercase_encoding, &uppercase_hash);
+            let parser = ZcashdParser::new(&dump, ParseOptions::new());
+            assert!(matches!(
+                parser.parse_unified_accounts(),
+                Err(Error::UfvkFingerprintMismatch)
+            ));
+            assert_eq!(parser.unparsed_keys.borrow().len(), 1);
+        }
     }
-
-    /// The first byte of a CompactSize that holds a 16-bit length.
-    const COMPACT_SIZE_U16_MARKER: u8 = 0xFD;
 
     /// Verifies `parse_cscripts` plumbs BDB records all the way through to a
     /// `HashMap<ScriptId, Script>` keyed by the 20-byte script hash carried in

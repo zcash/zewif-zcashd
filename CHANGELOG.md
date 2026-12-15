@@ -27,6 +27,9 @@ and this library adheres to Rust's notion of
 - `MigrateError` variants `LegacyAccountDerivation` and
   `LegacyAccountUfvkEncoding`.
 - `Error::LegacySeedFingerprintMismatch`.
+- `Error::UfvkFingerprintMismatch`, which parsing returns when a `unifiedfvk`
+  record is not keyed by the zcashd fingerprint of the key's canonical
+  encoding.
 
 ### Changed
 - `migrate_to_zewif` now exports each legacy Sapling spending key as its own

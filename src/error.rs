@@ -65,6 +65,10 @@ pub enum Error {
     #[error("unexpected value for UnifiedAccountMetadata: {0:#010x}")]
     UnexpectedUnifiedAccountMetadataValue(u32),
 
+    /// A `unifiedfvk` record is stored under a key that does not match its UFVK.
+    #[error("unifiedfvk record is corrupt: its key does not match its UFVK fingerprint")]
+    UfvkFingerprintMismatch,
+
     /// The `hdseed` record's payload was not exactly 32 bytes.
     #[error("legacy HD seed must be exactly 32 bytes")]
     InvalidLegacySeedLength,

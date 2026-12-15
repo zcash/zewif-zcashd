@@ -6,13 +6,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use zcash_address::unified::{Encoding, Ufvk};
 use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_protocol::consensus::NetworkType;
 use zewif::{Data, SeedFingerprint, sapling::SaplingIncomingViewingKey};
 
 use crate::{
     parse,
     parser::prelude::*,
-    zcashd_wallet::{CompactSize, u256},
+    zcashd_wallet::{CompactSize, UfvkFingerprint, u256},
 };
 
 impl Parse for String {
@@ -402,13 +404,34 @@ impl Parse for ::sapling::zip32::ExtendedSpendingKey {
     }
 }
 
+pub(crate) struct DecodedUfvk {
+    pub key: UnifiedFullViewingKey,
+    network: NetworkType,
+    container: Ufvk,
+}
+
+impl DecodedUfvk {
+    pub fn fingerprint(&self) -> UfvkFingerprint {
+        UfvkFingerprint::from_encoding(&self.container.encode(&self.network))
+    }
+}
+
+impl Parse for DecodedUfvk {
+    fn parse(p: &mut Parser) -> Result<Self> {
+        let ufvk_str: String = parse!(p, "ufvk string")?;
+        let (network, _, container) = Ufvk::decode(&ufvk_str)?;
+        let key = UnifiedFullViewingKey::parse(&container)?;
+        Ok(Self {
+            key,
+            network,
+            container,
+        })
+    }
+}
+
 impl Parse for UnifiedFullViewingKey {
     fn parse(p: &mut Parser) -> Result<Self> {
-        use zcash_address::unified::Encoding;
-
-        let ufvk_str: String = parse!(p, "ufvk string")?;
-        let (_, _, ufvk) = zcash_address::unified::Ufvk::decode(&ufvk_str)?;
-        Ok(Self::parse(&ufvk)?)
+        Ok(DecodedUfvk::parse(p)?.key)
     }
 }
 
