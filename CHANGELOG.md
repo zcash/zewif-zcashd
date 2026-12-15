@@ -130,7 +130,9 @@ and this library adheres to Rust's notion of
   therefore reported its legacy HD seed as absent, and exports omitted the
   seed from the secret store. This includes a wallet that zcashd v4.6 or
   earlier encrypted, which keeps its `hdseed` record next to the `chdseed`
-  one: its legacy HD seed is now read without a passphrase. A wallet whose
+  one: under `EncryptedKeyPolicy::Skip` its legacy HD seed is now read
+  without a passphrase, and under `Decrypt` the plaintext seed is used and
+  the encrypted one is checked against the same fingerprint. A wallet whose
   two records are keyed by different fingerprints is rejected with
   `Error::InconsistentKeyEncryption`. A legacy HD seed record, plaintext or
   decrypted, that is not keyed by the fingerprint of its seed is rejected

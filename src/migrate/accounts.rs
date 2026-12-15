@@ -332,8 +332,8 @@ pub(crate) fn build_accounts(
         accounts.push(account);
     }
 
-    // The synthesized legacy account: a hybrid pool holding transparent,
-    // legacy Sapling, and Sprout addresses (zcashd account 0x7FFFFFFF; see
+    // The synthesized legacy account: the pool holding transparent and
+    // Sprout addresses (zcashd account 0x7FFFFFFF; see
     // `legacy_account_key` above for its derivation).
     let mut legacy = match &legacy_account_key {
         Some((ufvk, _)) => Account::new(AccountViewingKey::Ufvk(

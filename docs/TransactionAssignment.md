@@ -67,8 +67,9 @@ deterministic order (by index, then address- or key-sorted), so a given
   addresses, the legacy account for a legacy address. Every other key goes to
   the legacy account, marked `Imported`/`Foreign`, and so does every
   watch-only or redeem script, marked `Foreign` with no spend authority.
-- **Sapling addresses** (both `sapzaddr` records and view-only extended FVKs
-  recovered to their default address) go to the account whose Sapling viewing
+- **Sapling addresses** (`sapzaddr` records, plus the default address of a
+  view-only extended FVK or of a spending key that has no such record) go to
+  the account whose Sapling viewing
   key views them, falling back to the legacy account when none does.
 - **Sprout addresses** go to the legacy account.
 

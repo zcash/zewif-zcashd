@@ -246,10 +246,10 @@ fn transparent_spend_info(
 /// Whether zcashd left the default address of a Sapling spending key out of
 /// the wallet database when it created or imported the key.
 ///
-/// This is zcashd's own test, from the load-time code that writes the missing
-/// records: every key but those derived from the mnemonic seed, whose
-/// addresses it always wrote. `mnemonic_fingerprint` is that seed's
-/// fingerprint, if the wallet has one.
+/// This follows the load-time code in zcashd that writes the missing
+/// records, which passes over a key whose metadata names the mnemonic seed.
+/// `mnemonic_fingerprint` is the `mnemonichdchain` fingerprint, standing in
+/// for the seed zcashd holds in memory.
 fn default_address_was_unpersisted(
     key_seed_fingerprint: Option<&[u8; 32]>,
     mnemonic_fingerprint: Option<&[u8; 32]>,
@@ -276,10 +276,11 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
     // (the source maps have no stable iteration order).
     let mut collected: Vec<(String, zewif::sapling::Address, KeyScope, usize)> = Vec::new();
 
-    // Spend-capable and view-only-with-default-address Sapling addresses have a
-    // `sapzaddr` record.
+    // The addresses zcashd recorded, each in a `sapzaddr` record.
+    let mut recorded: HashSet<String> = HashSet::new();
     for (sapling_address, ivk) in wallet.sapling_z_addresses() {
         let addr_str = sapling_address.to_string(network);
+        recorded.insert(addr_str.clone());
         // Note: the parsed z-address exposes its raw diversifier, which is
         // part of the address encoding itself, not the ZIP 32 diversifier
         // index; legacy zcashd records no index, so none is set here.
@@ -308,7 +309,7 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
         }
         let dfvk = key.extsk().to_diversifiable_full_viewing_key();
         let addr_str = default_address(&dfvk);
-        if collected.iter().any(|(existing, _, _, _)| *existing == addr_str) {
+        if !recorded.insert(addr_str.clone()) {
             continue;
         }
         let ivk = sapling_ivk(&dfvk, zip32::Scope::External);

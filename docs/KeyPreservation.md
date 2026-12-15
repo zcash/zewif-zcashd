@@ -60,9 +60,10 @@ than as a separate per-address key registry:
   get an account that carries the key's extended full viewing key
   (`AccountViewingKey::SaplingExtFvk`), unless another account already scans
   with that key (see [TransactionAssignment.md](TransactionAssignment.md)). A
-  view-only key imported with `addDefaultAddress=false`, which has no companion
-  `sapzaddr` record, also has its canonical default address computed, so the
-  address is not lost.
+  key with no companion `sapzaddr` record also has its canonical default
+  address computed, so the address is not lost: a view-only key imported with
+  `addDefaultAddress=false`, or a spending key last stored by a `zcashd`
+  earlier than v4.7.0.
 - The **synthesized legacy account** carries the legacy transparent and Sprout
   addresses. When the wallet has a seed it is keyed by the UFVK derived at
   account `0x7FFFFFFF`; otherwise it is keyed as a transparent address set.
@@ -75,10 +76,9 @@ than as a separate per-address key registry:
 Some data is omitted because a ZeWIF importer can recover it from what is
 preserved plus chain access:
 
-- **Full viewing keys as separate records.** For unified accounts the UFVK is
-  already the full viewing key; for shielded addresses the FVK is derivable from
-  the spending key held in the secret store. Storing FVKs separately would
-  duplicate derivable data.
+- **Full viewing keys as separate records.** Each account carries its viewing
+  key: the UFVK of a unified account, and the extended full viewing key of a
+  Sapling key's account. No viewing key is stored apart from an account.
 - **Full incremental witnesses.** Only the **note commitment tree position** of
   each received note is recorded (`CommitmentTreeData::Position`), not a
   reconstructed witness. `zcashd`'s parsed witness snapshot exposes only raw
