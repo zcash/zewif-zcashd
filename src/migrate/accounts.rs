@@ -225,7 +225,7 @@ pub(crate) fn build_accounts(
     let sapling_dfvks: Vec<DiversifiableFullViewingKey> = wallet
         .sapling_keys()
         .keypairs()
-        .map(|key| sapling_key_dfvk(key.extsk()))
+        .map(|key| key.extsk().to_diversifiable_full_viewing_key())
         .collect();
     let covered_ivks = covered_sapling_ivks(
         unified_accounts
@@ -396,14 +396,6 @@ pub(crate) fn sapling_ivk(
     scope: zip32::Scope,
 ) -> SaplingIncomingViewingKey {
     SaplingIncomingViewingKey::new(dfvk.to_ivk(scope).to_repr())
-}
-
-/// The viewing key of a Sapling extended spending key.
-pub(crate) fn sapling_key_dfvk(extsk: &sapling::zip32::ExtendedSpendingKey) -> DiversifiableFullViewingKey {
-    #[allow(deprecated)]
-    extsk
-        .to_extended_full_viewing_key()
-        .to_diversifiable_full_viewing_key()
 }
 
 /// The Sapling incoming viewing keys that some other key already scans with:
@@ -590,6 +582,8 @@ pub(crate) fn derivation_info_from_keypath(keypath: &str) -> Option<DerivationIn
 
 #[cfg(test)]
 mod tests {
+    use sapling::zip32::ExtendedSpendingKey;
+
     use super::*;
 
     /// A seed-derived transparent key routes to the account at its seed and
@@ -727,7 +721,7 @@ mod tests {
 
     /// The Sapling extended spending key of the unified spending key that
     /// `seed` derives at account 0.
-    fn sapling_extsk(seed: [u8; 32]) -> sapling::zip32::ExtendedSpendingKey {
+    fn sapling_extsk(seed: [u8; 32]) -> ExtendedSpendingKey {
         zcash_keys::keys::UnifiedSpendingKey::from_seed(
             &zcash_protocol::consensus::MAIN_NETWORK,
             &seed,
@@ -761,9 +755,9 @@ mod tests {
         let standalone = sapling_extsk([0xEF; 32]);
         let standalone_change = standalone.derive_internal().expect("derives");
 
-        let account_keys = [sapling_key_dfvk(&unified)];
+        let account_keys = [unified.to_diversifiable_full_viewing_key()];
         let stored = [&unified, &unified_change, &standalone, &standalone_change]
-            .map(sapling_key_dfvk);
+            .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key);
 
         assert_eq!(
             skipped(&account_keys, &stored),
@@ -783,11 +777,12 @@ mod tests {
         let view_only = sapling_extsk([0xAB; 32]);
         let view_only_change = view_only.derive_internal().expect("derives");
 
-        let stored = [sapling_key_dfvk(&standalone)];
+        let stored = [standalone.to_diversifiable_full_viewing_key()];
         let scanned = scanned_sapling_ivks(
-            &covered_sapling_ivks(&[sapling_key_dfvk(&unified)], &stored),
+            &covered_sapling_ivks(&[unified.to_diversifiable_full_viewing_key()], &stored),
             &stored,
-            &[&view_only, &view_only_change].map(sapling_key_dfvk),
+            &[&view_only, &view_only_change]
+                .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key),
         );
 
         assert_eq!(
@@ -800,7 +795,7 @@ mod tests {
             ]
             .map(|key| {
                 scanned.contains(&sapling_ivk(
-                    &sapling_key_dfvk(key),
+                    &key.to_diversifiable_full_viewing_key(),
                     zip32::Scope::External,
                 ))
             }),
@@ -825,7 +820,7 @@ mod tests {
     /// A key stored on its own is not covered by its own viewing key.
     #[test]
     fn a_lone_standalone_key_is_not_covered() {
-        let stored = [sapling_key_dfvk(&sapling_extsk([0xEF; 32]))];
+        let stored = [sapling_extsk([0xEF; 32]).to_diversifiable_full_viewing_key()];
         assert_eq!(skipped(&[], &stored), [false]);
     }
 

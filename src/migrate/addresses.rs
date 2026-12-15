@@ -17,7 +17,7 @@ use crate::{
     ZcashdWallet,
     migrate::{
         WalletAccounts,
-        accounts::{sapling_ivk, sapling_key_dfvk, scope_for_change, transparent_key_route},
+        accounts::{sapling_ivk, scope_for_change, transparent_key_route},
         primitives::address_network_from_zewif,
     },
     zcashd_wallet::{
@@ -307,7 +307,7 @@ fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts
         if !default_address_was_unpersisted(key.metadata().seed_fp(), mnemonic_fingerprint) {
             continue;
         }
-        let dfvk = sapling_key_dfvk(key.extsk());
+        let dfvk = key.extsk().to_diversifiable_full_viewing_key();
         let addr_str = default_address(&dfvk);
         if collected.iter().any(|(existing, _, _, _)| *existing == addr_str) {
             continue;
