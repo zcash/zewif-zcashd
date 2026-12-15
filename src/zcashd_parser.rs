@@ -890,24 +890,34 @@ impl<'a> ZcashdParser<'a> {
         if !self.dump.has_keys_for_keyname("cmnemonicphrase") {
             return Ok(seed.map(WalletMnemonic::Seed));
         }
+        let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
+        // The record key is the seed's ZIP 32 fingerprint.
+        let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+        // zcashd leaves `mnemonicphrase` in place when it writes
+        // `cmnemonicphrase`, so a wallet may hold both. They must name the
+        // same seed, and then the plaintext one is used.
+        if let Some(seed) = &seed
+            && &fingerprint != seed.fingerprint()
+        {
+            return Err(Error::InconsistentKeyEncryption {
+                keyname: "mnemonicphrase",
+            });
+        }
         let Some(master_key) = master_key else {
             if let Some(seed) = seed {
+                self.mark_key_parsed(&key);
                 return Ok(Some(WalletMnemonic::Seed(seed)));
             }
             if !self.skip_encrypted() {
                 return Err(Error::EncryptedWalletRequiresPassphrase);
             }
-            let (key, _) = self.dump.record_for_keyname("cmnemonicphrase")?;
-            let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
             self.mark_key_parsed(&key);
             return Ok(Some(WalletMnemonic::Skipped(fingerprint)));
         };
 
-        let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
-        // The first 16 bytes of the record key (the seed's ZIP 32 fingerprint)
-        // supply the AES IV. The decrypted value has the same format as a
-        // plaintext `mnemonicphrase` value.
-        let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+        // The first 16 bytes of the record key supply the AES IV. The
+        // decrypted value has the same format as a plaintext
+        // `mnemonicphrase` value.
         let ciphertext = parse!(buf = &value, Data, "cmnemonicphrase ciphertext")?;
         let plaintext = decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
         let mnemonic = parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
@@ -1742,6 +1752,51 @@ mod tests {
         assert!(matches!(
             parse_keyed_by(&[0xBBu8; 32]),
             Err(Error::MnemonicFingerprintMismatch {
+                keyname: "mnemonicphrase"
+            })
+        ));
+    }
+
+    /// zcashd leaves the `mnemonicphrase` record in place when it writes
+    /// `cmnemonicphrase`. A wallet with both under one fingerprint yields the
+    /// plaintext phrase without a passphrase; under different fingerprints
+    /// the two name different seeds, which zcashd never writes.
+    #[test]
+    fn mnemonicphrase_alongside_cmnemonicphrase_must_name_the_same_seed() {
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_entropy(vec![0u8; 32])
+            .expect("32 bytes of entropy");
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
+            .expect("a BIP-39 seed has a fingerprint")
+            .to_bytes();
+        let phrase = mnemonic.phrase();
+        let value = english_mnemonic_value(phrase);
+        let dump_with_encrypted_keyed_by = |key: &[u8; 32]| {
+            dump_with_records(vec![
+                (
+                    make_bdb_key("mnemonicphrase", &fingerprint),
+                    Data::from_slice(&value),
+                ),
+                // Never decrypted: no passphrase is supplied.
+                (make_bdb_key("cmnemonicphrase", key), Data::from_slice(&value)),
+            ])
+        };
+        let skip = || ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip);
+
+        let dump = dump_with_encrypted_keyed_by(&fingerprint);
+        let parser = ZcashdParser::new(&dump, skip());
+        assert!(matches!(
+            parser.parse_mnemonic_phrase(None),
+            Ok(Some(WalletMnemonic::Seed(seed))) if seed.mnemonic().mnemonic() == phrase
+        ));
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "both mnemonic records are accounted for"
+        );
+
+        let dump = dump_with_encrypted_keyed_by(&[0xBBu8; 32]);
+        assert!(matches!(
+            ZcashdParser::new(&dump, skip()).parse_mnemonic_phrase(None),
+            Err(Error::InconsistentKeyEncryption {
                 keyname: "mnemonicphrase"
             })
         ));

@@ -93,6 +93,10 @@ and this library adheres to Rust's notion of
   holds them, not only for watch-only imports. The public key is the
   transparent key's viewing half; a viewing-only import (which strips the
   secret store) needs it to register the address for watching.
+- A wallet whose `mnemonicphrase` and `cmnemonicphrase` records are keyed by
+  different fingerprints is rejected with `Error::InconsistentKeyEncryption`.
+  zcashd keeps the plaintext record when it encrypts, so both are present in
+  an encrypted wallet and name the same seed.
 
 ### Fixed
 - A wallet that holds a legacy `wkey` record now parses. The record was read

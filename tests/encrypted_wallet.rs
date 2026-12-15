@@ -156,6 +156,18 @@ fn reject_mode_reports_an_encrypted_wallet() {
     }
 }
 
+/// zcashd leaves the plaintext `mnemonicphrase` record in place on
+/// encryption; skip mode reads it and accounts for the encrypted one too.
+#[test]
+fn skip_mode_leaves_no_record_unparsed() {
+    let dump = require_fixture_dump!(ENCRYPTED_FIXTURE);
+
+    let (_, unparsed) = ZcashdParser::parse_dump_with_policy(dump, false, EncryptedKeyPolicy::Skip)
+        .expect("skip mode succeeds without a passphrase");
+
+    assert!(unparsed.is_empty(), "unparsed records: {unparsed:?}");
+}
+
 #[test]
 fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
     let dump = require_fixture_dump!(ENCRYPTED_FIXTURE);
