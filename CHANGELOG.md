@@ -106,12 +106,13 @@ and this library adheres to Rust's notion of
   record is keyed by the seed's fingerprint, but it was looked up as a
   keyname-only singleton, which never matches; every unencrypted wallet
   therefore reported its legacy HD seed as absent, and exports omitted the
-  seed from the secret store. Encrypted wallets (`chdseed`) were unaffected.
-  A legacy HD seed record, plaintext or encrypted, that is not keyed by the
-  fingerprint of its seed is rejected with
-  `Error::LegacySeedFingerprintMismatch`, as zcashd rejects it. A wallet
-  that holds both an `hdseed` and a `chdseed` record is rejected with
-  `Error::InconsistentKeyEncryption`.
+  seed from the secret store. This includes a wallet that zcashd v4.6 or
+  earlier encrypted, which keeps its `hdseed` record next to the `chdseed`
+  one: its legacy HD seed is now read without a passphrase. A wallet whose
+  two records are keyed by different fingerprints is rejected with
+  `Error::InconsistentKeyEncryption`. A legacy HD seed record, plaintext or
+  decrypted, that is not keyed by the fingerprint of its seed is rejected
+  with `Error::LegacySeedFingerprintMismatch`, as zcashd rejects it.
 
 ## [0.1.0-rc.8] - 2026-12-14
 

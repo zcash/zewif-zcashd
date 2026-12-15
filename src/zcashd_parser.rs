@@ -807,11 +807,10 @@ impl<'a> ZcashdParser<'a> {
         // be discovered through the keyname index; a keyname-only value
         // lookup (`has_value_for_keyname`) never matches it.
         //
-        // Plaintext and encrypted seeds are mutually exclusive (see
-        // `parse_keys`); refuse a wallet that has both.
-        if self.dump.has_keys_for_keyname("hdseed") && self.dump.has_keys_for_keyname("chdseed") {
-            return Err(Error::InconsistentKeyEncryption { keyname: "hdseed" });
-        }
+        // A wallet may hold both an `hdseed` and a `chdseed` record: zcashd
+        // up to v4.6 wrote `chdseed` on encryption without erasing `hdseed`.
+        // The plaintext record is used, and the encrypted one must be the
+        // same seed.
         if self.dump.has_keys_for_keyname("hdseed") {
             let (key, value) = self
                 .dump
@@ -822,7 +821,29 @@ impl<'a> ZcashdParser<'a> {
             let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
             let seed_data = parse!(buf = &value, Data, "legacy seed data")?;
             self.mark_key_parsed(&key);
-            checked_legacy_seed(seed_data.into(), key.data.as_slice(), "hdseed").map(Some)
+            let seed = checked_legacy_seed(seed_data.into(), key.data.as_slice(), "hdseed")?;
+            if self.dump.has_keys_for_keyname("chdseed") {
+                let (encrypted_key, encrypted_value) = self.dump.record_for_keyname("chdseed")?;
+                // Both records are keyed by the fingerprint of their seed.
+                if encrypted_key.data.as_slice() != key.data.as_slice() {
+                    return Err(Error::InconsistentKeyEncryption { keyname: "hdseed" });
+                }
+                if let Some(master_key) = master_key {
+                    let ciphertext = parse!(buf = &encrypted_value, Data, "chdseed ciphertext")?;
+                    let seed_bytes = decrypt_secret(
+                        master_key,
+                        ciphertext.as_slice(),
+                        encrypted_key.data.as_slice(),
+                    )?;
+                    checked_legacy_seed(
+                        seed_bytes.to_vec(),
+                        encrypted_key.data.as_slice(),
+                        "chdseed",
+                    )?;
+                }
+                self.mark_key_parsed(&encrypted_key);
+            }
+            Ok(Some(seed))
         } else if self.dump.has_keys_for_keyname("chdseed") {
             // An encrypted wallet stores its legacy HD seed as a `chdseed`
             // record; the AES IV is the seed's ZIP-32 fingerprint (the record
@@ -1437,13 +1458,17 @@ mod tests {
         );
     }
 
-    /// A wallet with both a plaintext and an encrypted legacy HD seed is
-    /// refused, since the two could hold different seeds.
+    /// zcashd up to v4.6 leaves the `hdseed` record in place when it writes
+    /// `chdseed`, so a wallet with both under one fingerprint is accepted,
+    /// without a passphrase, and yields the plaintext seed.
     #[test]
-    fn hdseed_alongside_chdseed_is_rejected() {
-        let fingerprint = [0xBBu8; 32];
+    fn hdseed_alongside_chdseed_yields_the_plaintext_seed() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a valid seed length")
+            .to_bytes();
         let mut value = vec![32];
-        value.extend_from_slice(&[0xA5u8; 32]);
+        value.extend_from_slice(&seed);
         let dump = dump_with_records(vec![
             (
                 make_bdb_key("hdseed", &fingerprint),
@@ -1451,6 +1476,36 @@ mod tests {
             ),
             (
                 make_bdb_key("chdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+        ]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        let parsed = parser.parse_hdseed(None).expect("parses");
+        assert_eq!(parsed.map(|s| s.as_slice().to_vec()), Some(seed.to_vec()));
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "both seed records are accounted for"
+        );
+    }
+
+    /// An `hdseed` and a `chdseed` record keyed by different fingerprints
+    /// hold different seeds, which zcashd never writes.
+    #[test]
+    fn hdseed_alongside_a_chdseed_for_another_seed_is_rejected() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a valid seed length")
+            .to_bytes();
+        let mut value = vec![32];
+        value.extend_from_slice(&seed);
+        let dump = dump_with_records(vec![
+            (
+                make_bdb_key("hdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("chdseed", &[0xBBu8; 32]),
                 Data::from_slice(&value),
             ),
         ]);
