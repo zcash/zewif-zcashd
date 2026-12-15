@@ -16,14 +16,16 @@
 mod common;
 
 use common::require_fixture_dump;
+use secrecy::ExposeSecret;
 use zcash_address::{ToAddress, ZcashAddress};
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{NetworkConstants, NetworkType};
 use zewif::{
     AccountPurpose, AccountViewingKey, BlockHeight, Data, KeyScope, KeySource, ProtocolAddress,
+    Secrets, SeedMaterial,
 };
 use zewif_zcashd::{
     BDBDump, EncryptedKeyPolicy, Error, SecretVec, ZcashdDump, ZcashdParser, ZcashdWallet,
-    migrate_to_zewif,
+    migrate_to_zewif, zcashd_wallet::MnemonicSeed,
 };
 
 const ENCRYPTED_FIXTURE: &str = "encrypted-regtest-wallet.dat";
@@ -174,7 +176,7 @@ fn skip_mode_leaves_no_record_unparsed() {
 }
 
 #[test]
-fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
+fn skip_mode_preserves_sapling_spending_derivation() {
     let dump = require_fixture_dump!(ENCRYPTED_FIXTURE);
 
     let wallet = parse_encrypted(dump, EncryptedKeyPolicy::Skip)
@@ -204,7 +206,7 @@ fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
         .next()
         .expect("the Sapling viewing account");
     assert!(sapling_accounts.next().is_none());
-    assert_eq!(account.purpose(), Some(AccountPurpose::ViewOnly));
+    assert_eq!(account.purpose(), Some(AccountPurpose::Spending));
     // The seed is exported without the passphrase, so the key keeps the
     // derivation that the decrypted wallet records for it.
     let decrypted_wallet =
@@ -217,8 +219,10 @@ fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
         .find(|account| matches!(account.viewing_key(), AccountViewingKey::SaplingExtFvk(_)))
         .expect("the Sapling spending account")
         .key_source();
-    assert!(matches!(decrypted_source, Some(KeySource::Derived(_))));
     assert_eq!(account.key_source(), decrypted_source);
+    let Some(KeySource::Derived(source)) = account.key_source() else {
+        panic!("the skipped key is seed-derived");
+    };
 
     let expected =
         sapling::zip32::ExtendedSpendingKey::from_bytes(&hex::decode(Z_EXTSK_HEX).unwrap())
@@ -246,13 +250,34 @@ fn skip_mode_exports_sapling_viewing_keys_without_spending_keys() {
     assert_eq!(address.scope(), Some(KeyScope::External));
     assert_eq!(sapling.address(), Z_ADDR);
     assert!(sapling_addresses.next().is_none());
-    if let Some(secrets) = document.secrets() {
-        let zewif::Secrets::Plain(store) = secrets else {
-            panic!("migration exports a plaintext secret store");
-        };
-        assert!(store.sapling_keys().is_empty());
-        assert!(store.transparent_keys().is_empty());
-    }
+    let Some(Secrets::Plain(store)) = document.secrets() else {
+        panic!("migration exports a plaintext secret store");
+    };
+    assert!(store.sapling_keys().is_empty());
+    assert!(store.transparent_keys().is_empty());
+
+    let entry = store
+        .seeds()
+        .iter()
+        .find(|entry| entry.fingerprint() == source.seed_fingerprint())
+        .expect("the derivation points to an exported seed");
+    let SeedMaterial::Bip39Mnemonic(phrase) = entry.material() else {
+        panic!("the fixture key derives from the mnemonic");
+    };
+    let seed = MnemonicSeed::from_mnemonic(phrase.clone()).expect("a valid mnemonic");
+    let spending_key = zcash_keys::keys::sapling::spending_key(
+        seed.seed().expose_secret(),
+        NetworkType::Regtest.coin_type(),
+        source.account_index().try_into().unwrap(),
+    )
+    .unwrap()
+    .derive_child(zip32::ChildIndex::hardened(
+        source
+            .legacy_address_index()
+            .expect("a legacy Sapling path"),
+    ))
+    .unwrap();
+    assert_eq!(hex::encode(spending_key.to_bytes()), Z_EXTSK_HEX);
 }
 
 #[test]
@@ -315,9 +340,21 @@ fn skip_and_decrypt_recover_the_same_sapling_addresses() {
             expected.sort();
         }
         for policy in [EncryptedKeyPolicy::Skip, decrypt_with(PASSPHRASE)] {
+            let skip = matches!(&policy, EncryptedKeyPolicy::Skip);
             let wallet = parse_encrypted(&dump, policy).expect("parses");
             let document =
                 migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).expect("migrates");
+            if skip && !mnemonic_derived {
+                let account = document.wallets()[0]
+                    .accounts()
+                    .iter()
+                    .find(|account| {
+                        matches!(account.viewing_key(), AccountViewingKey::SaplingExtFvk(_))
+                    })
+                    .expect("the skipped key still has a Sapling account");
+                assert_eq!(account.purpose(), Some(AccountPurpose::ViewOnly));
+                assert_eq!(account.key_source(), Some(&KeySource::Imported));
+            }
             let mut addresses: Vec<_> = document.wallets()[0]
                 .accounts()
                 .iter()

@@ -48,9 +48,8 @@ pub(crate) struct WalletAccounts {
     /// The accounts, in stable order: one per unified account (ascending
     /// ZIP-32 account index), then one per stored UFVK that no unified
     /// account claims (ascending by UFVK fingerprint), then one per legacy
-    /// Sapling spending key and one per view-only Sapling viewing key (each
-    /// ascending by viewing-key encoding), followed by the synthesized legacy
-    /// account.
+    /// Sapling spending key and one per Sapling viewing key (each ascending
+    /// by viewing-key encoding), followed by the synthesized legacy account.
     pub accounts: Vec<Account>,
     /// Maps the zcashd UFVK fingerprint of each unified account and of each
     /// orphaned-UFVK account to its index in [`Self::accounts`], used to
@@ -297,11 +296,10 @@ pub(crate) fn build_accounts(
         accounts.push(account);
     }
 
-    // View-only Sapling keys: one account per
-    // extended full viewing key, so that an importer can represent the key.
-    // A viewing key that a stored spending key, an account or another
-    // viewing key already scans with gets none.
-    let view_only_sapling = wallet
+    // One account per Sapling extended full viewing key, unless another
+    // exported key already scans with it. This includes the plaintext
+    // viewing keys of skipped encrypted spending keys.
+    let sapling_viewing_keys = wallet
         .sapling_extended_full_viewing_keys()
         .iter()
         .map(|(ivk, efvk)| {
@@ -311,22 +309,25 @@ pub(crate) fn build_accounts(
         })
         .collect();
     for (i, (encoding, (ivk, efvk), dfvk)) in
-        uncovered_sapling_keys(view_only_sapling, covered_ivks(&sapling_routes)).enumerate()
+        uncovered_sapling_keys(sapling_viewing_keys, covered_ivks(&sapling_routes)).enumerate()
     {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
         account.set_name(format!("zcashd sapling viewing key {i}"));
-        // A viewing key retained from a skipped encrypted spending key has
-        // that key's metadata.
-        account.set_key_source(
-            wallet
-                .skipped_sapling_key_metadata()
-                .get(ivk)
-                .map_or(KeySource::Imported, |metadata| source_for(efvk, metadata)),
-        );
+        let source = wallet
+            .skipped_sapling_key_metadata()
+            .get(ivk)
+            .map_or(KeySource::Imported, |metadata| source_for(efvk, metadata));
+        // A verified derivation lets the importer spend from the exported
+        // seed even when the encrypted spending key itself was skipped.
+        account.set_purpose(if matches!(&source, KeySource::Derived(_)) {
+            AccountPurpose::Spending
+        } else {
+            AccountPurpose::ViewOnly
+        });
+        account.set_key_source(source);
         account.set_provenance(ZCASHD_SAPLING_VIEWING_KEY_PROVENANCE);
-        account.set_purpose(AccountPurpose::ViewOnly);
 
         let idx = accounts.len();
         insert_sapling_routes(&mut sapling_routes, idx, &dfvk);
