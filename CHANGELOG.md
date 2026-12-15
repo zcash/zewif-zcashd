@@ -33,10 +33,11 @@ and this library adheres to Rust's notion of
   account, keyed by the key's extended full viewing key, with provenance
   `zcashd_sapling_key` and (where the key's metadata records one under a
   seed the document exports) its seed derivation. The provenance `zcashd_legacy` still identifies only the
-  synthesized legacy account. A key gets no account when another key already
-  scans with its incoming viewing key: the Sapling receiver key and the
-  internal (change) key of a stored UFVK, both of which zcashd also stores in
-  the Sapling keystore, and the change key of another stored Sapling key.
+  synthesized legacy account. A key gets no account when an exported UFVK
+  account or another exported Sapling spending account already scans with
+  its incoming viewing key. This covers the receiver and change keys of a
+  stored UFVK, both of which zcashd stores in the Sapling keystore, and the
+  change key of another exported Sapling spending account.
   Previously legacy Sapling keys traveled only in the secret store, so a
   viewing-only importer had no account under which to represent them.
 - `migrate_to_zewif` now exports each view-only Sapling extended full viewing
@@ -48,9 +49,9 @@ and this library adheres to Rust's notion of
   `Imported` where its metadata records one under a seed the document
   exports, as zcashd keeps a plaintext mnemonic or legacy HD seed when it
   encrypts a wallet.
-  A viewing key gets no account when the wallet also holds its spending key,
-  when an account already scans with its incoming viewing key, or when it is
-  the internal (change) key of another view-only key. Previously
+  A viewing key gets no account when an exported account already scans with
+  its incoming viewing key (including the internal scope of another
+  view-only account). Previously
   these keys had no account, and their addresses and notes were attached to
   the synthesized legacy account, which cannot view them.
 - `migrate_to_zewif` now exports a stored UFVK that has no `unifiedaccount`

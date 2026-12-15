@@ -1514,6 +1514,159 @@ mod tests {
         ZcashdDump::from_bdb_dump(&bdb, true).expect("from_bdb_dump")
     }
 
+    #[test]
+    fn sapling_change_keys_get_coverage_from_retained_accounts() {
+        use zcash_address::ToAddress;
+        use zcash_keys::constants::testnet::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY;
+        use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, ProtocolAddress};
+
+        let usk = UnifiedSpendingKey::from_seed(&TestNetwork, &[0; 32], ::zip32::AccountId::ZERO)
+            .unwrap();
+        let parent = usk.sapling().unwrap();
+        let change = parent.derive_internal().unwrap();
+        let grandchild = change.derive_internal().unwrap();
+        #[allow(deprecated)]
+        let efvks =
+            [parent, &change, &grandchild].map(ExtendedSpendingKey::to_extended_full_viewing_key);
+        let encodings = efvks.each_ref().map(|efvk| {
+            zcash_keys::encoding::encode_extended_full_viewing_key(
+                HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
+                efvk,
+            )
+        });
+        let addresses = efvks.each_ref().map(|efvk| {
+            efvk.to_diversifiable_full_viewing_key()
+                .default_address()
+                .1
+                .to_bytes()
+        });
+
+        let version = pre_v5().version().to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let (pubkey, _) = wkey_record([0x07; 32], [0x07; 32]);
+        let wallet_records = vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
+        ];
+        let ufvk_encoding = usk
+            .to_unified_full_viewing_key()
+            .encode(&TestNetwork)
+            .unwrap();
+        let mut ufvk_value = Vec::new();
+        zcash_encoding::Vector::write_bytes(&mut ufvk_value, ufvk_encoding.as_bytes()).unwrap();
+        let ufvk_fingerprint = hex::decode(TESTNET_UFVK_FINGERPRINT_HEX).unwrap();
+
+        for (spending, owners, orphaned_ufvk) in [
+            ([true, true, true], [0, 0, 2], false),
+            ([false, false, false], [0, 0, 2], false),
+            ([true, true, false], [0, 0, 2], false),
+            // A view-only parent cannot claim its spendable child.
+            ([false, true, false], [0, 1, 1], false),
+            // The orphaned UFVK owns its receiver and change keys.
+            ([true, true, true], [0, 0, 2], true),
+        ] {
+            let mut records = wallet_records.clone();
+            if orphaned_ufvk {
+                records.push((
+                    make_bdb_key("unifiedfvk", &ufvk_fingerprint),
+                    Data::from_slice(&ufvk_value),
+                ));
+            }
+            for (idx, extsk) in [parent, &change, &grandchild].into_iter().enumerate() {
+                let efvk = &efvks[idx];
+                let ivk = sapling_extfvk_ivk(efvk);
+                if spending[idx] {
+                    records.extend([
+                        (
+                            make_bdb_key("sapzkey", ivk.as_bytes()),
+                            Data::from_slice(&extsk.to_bytes()),
+                        ),
+                        (
+                            make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+                            Data::from_slice(&[0; 12]),
+                        ),
+                    ]);
+                } else {
+                    records.push((
+                        make_bdb_key("sapextfvk", &extfvk_bytes(efvk)),
+                        Data::from_slice(b"1"),
+                    ));
+                }
+                records.push((
+                    make_bdb_key("sapzaddr", &addresses[idx]),
+                    Data::from_slice(ivk.as_bytes()),
+                ));
+            }
+            let dump = dump_with_records(records);
+            let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new().fallback_network(Network::Testnet),
+            )
+            .expect("the wallet parses");
+            assert!(unparsed.is_empty());
+
+            let document =
+                crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).unwrap();
+            let accounts = document.wallets()[0].accounts();
+            assert_eq!(
+                accounts.len(),
+                3,
+                "two Sapling accounts and the legacy account"
+            );
+            for (idx, owner) in owners.into_iter().enumerate() {
+                let encoded_address = zcash_address::ZcashAddress::from_sapling(
+                    zcash_protocol::consensus::NetworkType::Test,
+                    addresses[idx],
+                )
+                .to_string();
+                let (account, address) = accounts
+                    .iter()
+                    .flat_map(|account| {
+                        account.addresses().iter().map(move |address| (account, address))
+                    })
+                    .find(|(_, address)| {
+                        matches!(address.address(), ProtocolAddress::Sapling(s) if s.address() == encoded_address)
+                    })
+                    .expect("each Sapling address remains covered");
+                if orphaned_ufvk && owner == 0 {
+                    assert!(matches!(
+                        account.viewing_key(),
+                        AccountViewingKey::Ufvk(ufvk) if ufvk.encoding() == ufvk_encoding
+                    ));
+                    assert_eq!(account.purpose(), None);
+                } else {
+                    assert!(matches!(
+                        account.viewing_key(),
+                        AccountViewingKey::SaplingExtFvk(efvk) if efvk.encoding() == encodings[owner]
+                    ));
+                    assert_eq!(
+                        account.purpose(),
+                        Some(if spending[owner] {
+                            AccountPurpose::Spending
+                        } else {
+                            AccountPurpose::ViewOnly
+                        })
+                    );
+                }
+                assert_eq!(
+                    address.scope(),
+                    Some(if owner == idx {
+                        KeyScope::External
+                    } else {
+                        KeyScope::Internal
+                    })
+                );
+            }
+        }
+    }
+
+    /// The zcashd UFVK ID of testnet account zero from the all-zero 32-byte seed.
+    const TESTNET_UFVK_FINGERPRINT_HEX: &str =
+        "4731ce255fd2841fd9fed45720e2534333e1108935a280e907609a72998690e9";
+
     /// Regression: the `hdseed` record is keyed by the seed's fingerprint,
     /// not by the bare keyname. It was previously looked up as a
     /// keyname-only singleton, which never matches, silently dropping the

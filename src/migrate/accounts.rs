@@ -83,8 +83,9 @@ pub(crate) struct WalletAccounts {
 ///
 /// Each zcashd unified account, and each stored UFVK that no unified account
 /// claims, becomes a [`AccountViewingKey::Ufvk`] account. Each legacy Sapling
-/// spending key and each view-only Sapling viewing key that no other account
-/// scans with becomes a [`AccountViewingKey::SaplingExtFvk`] account.
+/// spending key that no UFVK or other spending account scans with, and each
+/// view-only Sapling key that no other account scans with, becomes a
+/// [`AccountViewingKey::SaplingExtFvk`] account.
 /// Everything else (legacy transparent keys and Sprout keys) is collected
 /// into a single synthesized legacy account, mirroring zcashd's
 /// account-0x7FFFFFFF pool: keyed by the UFVK derived there when
@@ -207,6 +208,19 @@ pub(crate) fn build_accounts(
         }
         None => None,
     };
+    let legacy_sapling_key = legacy_account_key
+        .as_ref()
+        .and_then(|(ufvk, _)| ufvk.sapling());
+    let covered_ivks = |routes: &HashMap<_, _>| {
+        routes
+            .keys()
+            .copied()
+            .chain(legacy_sapling_key.into_iter().flat_map(|dfvk| {
+                [zip32::Scope::External, zip32::Scope::Internal]
+                    .map(|scope| sapling_ivk(dfvk, scope))
+            }))
+            .collect()
+    };
 
     // Legacy Sapling spending keys: one account per key, mirroring zcashd's
     // treatment of each `z_getnewaddress` key as a separate pool of funds.
@@ -219,22 +233,9 @@ pub(crate) fn build_accounts(
     // that key's internal (change) key in the Sapling keystore alongside
     // standalone keys, and its metadata does not reliably record the
     // derivation, so such keys are identified by their material rather than
-    // by metadata. An account for one would view funds that already belong to
-    // the covering account. The comparison covers every stored UFVK, each of
-    // which has an account above, and the legacy account's UFVK.
-    let sapling_dfvks: Vec<DiversifiableFullViewingKey> = wallet
-        .sapling_keys()
-        .keypairs()
-        .map(|key| key.extsk().to_diversifiable_full_viewing_key())
-        .collect();
-    let covered_ivks = covered_sapling_ivks(
-        unified_accounts
-            .full_viewing_keys
-            .values()
-            .chain(legacy_account_key.iter().map(|(ufvk, _)| ufvk))
-            .filter_map(|ufvk| ufvk.sapling()),
-        &sapling_dfvks,
-    );
+    // by metadata. In this pass, coverage comes from existing UFVK accounts,
+    // the synthesized legacy account's UFVK, and retained Sapling spending
+    // accounts.
     let (_, extfvk_hrp) = sapling_hrps(wallet.network());
     let network_type = params.network_type();
     // The seeds the secret store exports (see `build_secret_store`).
@@ -243,30 +244,27 @@ pub(crate) fn build_accounts(
         .into_iter()
         .chain(legacy_seed_fingerprint(wallet)?)
         .collect();
-    let mut legacy_sapling: Vec<(String, KeySource, DiversifiableFullViewingKey)> = wallet
+    let legacy_sapling = wallet
         .sapling_keys()
         .keypairs()
-        .filter_map(|key| {
+        .map(|key| {
             #[allow(deprecated)]
             let efvk = key.extsk().to_extended_full_viewing_key();
             let dfvk = efvk.to_diversifiable_full_viewing_key();
-            if covered_ivks.contains(&sapling_ivk(&dfvk, zip32::Scope::External)) {
-                return None;
-            }
             let source = sapling_key_source(
                 key.metadata().seed_fp(),
                 key.metadata().hd_keypath().map(|s| s.as_str()),
                 &network_type,
                 &exported_seeds,
             );
-            let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, &efvk);
-            Some((encoding, source, dfvk))
+            let encoding =
+                zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, &efvk);
+            (encoding, source, dfvk)
         })
         .collect();
-    // Deterministic order (the source key map has no stable iteration order),
-    // matching the secret store's viewing-key-sorted Sapling entries.
-    legacy_sapling.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-    for (i, (encoding, source, dfvk)) in legacy_sapling.into_iter().enumerate() {
+    for (i, (encoding, source, dfvk)) in
+        uncovered_sapling_keys(legacy_sapling, covered_ivks(&sapling_routes)).enumerate()
+    {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
@@ -285,20 +283,11 @@ pub(crate) fn build_accounts(
     // extended full viewing key, so that an importer can represent the key.
     // A viewing key that a stored spending key, an account or another
     // viewing key already scans with gets none.
-    let view_only_dfvks: Vec<DiversifiableFullViewingKey> = wallet
-        .sapling_extended_full_viewing_keys()
-        .values()
-        .map(|efvk| efvk.to_diversifiable_full_viewing_key())
-        .collect();
-    let scanned_ivks = scanned_sapling_ivks(&covered_ivks, &sapling_dfvks, &view_only_dfvks);
-    let mut view_only_sapling: Vec<(String, KeySource, DiversifiableFullViewingKey)> = wallet
+    let view_only_sapling = wallet
         .sapling_extended_full_viewing_keys()
         .iter()
-        .filter_map(|(ivk, efvk)| {
+        .map(|(ivk, efvk)| {
             let dfvk = efvk.to_diversifiable_full_viewing_key();
-            if scanned_ivks.contains(&sapling_ivk(&dfvk, zip32::Scope::External)) {
-                return None;
-            }
             // A viewing key retained from a skipped encrypted spending key
             // still has that key's metadata, and the seed it names may be
             // exported.
@@ -314,11 +303,12 @@ pub(crate) fn build_accounts(
                 },
             );
             let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, efvk);
-            Some((encoding, source, dfvk))
+            (encoding, source, dfvk)
         })
         .collect();
-    view_only_sapling.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-    for (i, (encoding, source, dfvk)) in view_only_sapling.into_iter().enumerate() {
+    for (i, (encoding, source, dfvk)) in
+        uncovered_sapling_keys(view_only_sapling, covered_ivks(&sapling_routes)).enumerate()
+    {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
@@ -367,10 +357,7 @@ pub(crate) fn build_accounts(
             (legacy_index, account_pubkey.clone()),
         );
     }
-    if let Some(dfvk) = legacy_account_key
-        .as_ref()
-        .and_then(|(ufvk, _)| ufvk.sapling())
-    {
+    if let Some(dfvk) = legacy_sapling_key {
         insert_sapling_routes(&mut sapling_routes, legacy_index, dfvk);
     }
     accounts.push(legacy);
@@ -411,58 +398,57 @@ pub(crate) fn sapling_ivk(
     SaplingIncomingViewingKey::new(dfvk.to_ivk(scope).to_repr())
 }
 
-/// The Sapling incoming viewing keys that some other key already scans with:
-/// the external and internal IVKs of each account key, and the internal IVK
-/// of each stored key.
-///
-/// A stored Sapling spending key whose external IVK is in this set gets no
-/// account of its own. That covers a unified account's receiver key and its
-/// change key, and the change key of another stored key, which
-/// `z_exportwallet` writes next to its parent and `z_importwallet` stores as
-/// a spending key in its own right.
-///
-/// A stored key's internal IVK is in the set whether or not that key gets an
-/// account, so the change key of a change key would be skipped with no
-/// account that views it. zcashd itself stores an internal key only for a
-/// unified account's Sapling key, never for an internal key, so such a chain
-/// arises only from keys imported by hand.
-fn covered_sapling_ivks<'a>(
-    account_keys: impl IntoIterator<Item = &'a DiversifiableFullViewingKey>,
-    stored_keys: impl IntoIterator<Item = &'a DiversifiableFullViewingKey>,
-) -> HashSet<SaplingIncomingViewingKey> {
-    let account_ivks = account_keys.into_iter().flat_map(|dfvk| {
-        [zip32::Scope::External, zip32::Scope::Internal].map(|scope| sapling_ivk(dfvk, scope))
-    });
-    let change_ivks = stored_keys
-        .into_iter()
-        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::Internal));
-    account_ivks.chain(change_ivks).collect()
-}
+type SaplingAccountKey = (String, KeySource, DiversifiableFullViewingKey);
 
-/// Every Sapling incoming viewing key that a stored spending key, an account
-/// or another view-only key scans with: `covered`, the external IVK of each
-/// stored key, and the internal IVK of each view-only key.
-///
-/// A view-only Sapling viewing key whose external IVK is in this set gets no
-/// account of its own. That includes the change key of another view-only
-/// key, which its parent's account already views.
-fn scanned_sapling_ivks(
-    covered: &HashSet<SaplingIncomingViewingKey>,
-    stored_keys: &[DiversifiableFullViewingKey],
-    view_only_keys: &[DiversifiableFullViewingKey],
-) -> HashSet<SaplingIncomingViewingKey> {
-    let stored_ivks = stored_keys
+/// Select the Sapling keys that need accounts of their own. `z_exportwallet`
+/// writes change keys alongside their parents, and `z_importwallet` stores
+/// them as standalone keys. Visit each parent before its change key: only
+/// a parent that gets an account can cover its change key.
+fn uncovered_sapling_keys(
+    mut keys: Vec<SaplingAccountKey>,
+    mut covered: HashSet<SaplingIncomingViewingKey>,
+) -> impl Iterator<Item = SaplingAccountKey> {
+    keys.retain(|(_, _, dfvk)| !covered.contains(&sapling_ivk(dfvk, zip32::Scope::External)));
+    keys.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+
+    let mut parent_counts = HashMap::new();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    let ivks: Vec<_> = keys
         .iter()
-        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::External));
-    let view_only_change_ivks = view_only_keys
+        .enumerate()
+        .map(|(idx, (_, _, dfvk))| {
+            let external = sapling_ivk(dfvk, zip32::Scope::External);
+            let internal = sapling_ivk(dfvk, zip32::Scope::Internal);
+            children.entry(external).or_default().push(idx);
+            *parent_counts.entry(internal).or_insert(0) += 1;
+            (external, internal)
+        })
+        .collect();
+    let mut ready: Vec<_> = ivks
         .iter()
-        .map(|dfvk| sapling_ivk(dfvk, zip32::Scope::Internal));
-    covered
-        .iter()
-        .copied()
-        .chain(stored_ivks)
-        .chain(view_only_change_ivks)
-        .collect()
+        .enumerate()
+        .filter_map(|(idx, (external, _))| (!parent_counts.contains_key(external)).then_some(idx))
+        .collect();
+    // Keep any keys with cyclic IVK dependencies so no coverage is lost.
+    let mut keep = vec![true; ivks.len()];
+    while let Some(idx) = ready.pop() {
+        let (external, internal) = ivks[idx];
+        keep[idx] = !covered.contains(&external);
+        if keep[idx] {
+            covered.insert(internal);
+        }
+        let remaining = parent_counts.get_mut(&internal).expect("counted above");
+        *remaining -= 1;
+        if *remaining == 0
+            && let Some(children) = children.remove(&internal)
+        {
+            ready.extend(children);
+        }
+    }
+
+    keys.into_iter()
+        .zip(keep)
+        .filter_map(|(key, keep)| keep.then_some(key))
 }
 
 /// The entries of `keys` that have no entry in `claims`, in ascending
@@ -751,11 +737,20 @@ mod tests {
         account_keys: &[DiversifiableFullViewingKey],
         stored: &[DiversifiableFullViewingKey],
     ) -> Vec<bool> {
-        let covered = covered_sapling_ivks(account_keys, stored);
-        stored
+        let mut routes = HashMap::new();
+        for (idx, dfvk) in account_keys.iter().enumerate() {
+            insert_sapling_routes(&mut routes, idx, dfvk);
+        }
+        let candidates = stored
             .iter()
-            .map(|dfvk| covered.contains(&sapling_ivk(dfvk, zip32::Scope::External)))
-            .collect()
+            .enumerate()
+            .map(|(idx, dfvk)| (idx.to_string(), KeySource::Imported, dfvk.clone()))
+            .collect();
+        let mut skipped = vec![true; stored.len()];
+        for (index, _, _) in uncovered_sapling_keys(candidates, routes.into_keys().collect()) {
+            skipped[index.parse::<usize>().unwrap()] = false;
+        }
+        skipped
     }
 
     /// zcashd stores a unified account's Sapling receiver key and that key's
@@ -790,28 +785,19 @@ mod tests {
         let view_only = sapling_extsk([0xAB; 32]);
         let view_only_change = view_only.derive_internal().expect("derives");
 
-        let stored = [standalone.to_diversifiable_full_viewing_key()];
-        let scanned = scanned_sapling_ivks(
-            &covered_sapling_ivks(&[unified.to_diversifiable_full_viewing_key()], &stored),
-            &stored,
-            &[&view_only, &view_only_change]
-                .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key),
-        );
-
         assert_eq!(
-            [
-                &unified,
-                &standalone,
-                &standalone_change,
-                &view_only,
-                &view_only_change
-            ]
-            .map(|key| {
-                scanned.contains(&sapling_ivk(
-                    &key.to_diversifiable_full_viewing_key(),
-                    zip32::Scope::External,
-                ))
-            }),
+            skipped(
+                &[&unified, &standalone]
+                    .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key),
+                &[
+                    &unified,
+                    &standalone,
+                    &standalone_change,
+                    &view_only,
+                    &view_only_change,
+                ]
+                .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key),
+            ),
             [true, true, true, false, true]
         );
     }
