@@ -4,7 +4,11 @@ use zewif::Data;
 use crate::{
     parse,
     parser::{error::DerPrivKeyError, prelude::*},
-    zcashd_wallet::{CompactSize, u256},
+    zcashd_wallet::{
+        CompactSize,
+        transparent::{PubKey, key_pair::key_pair_checksum},
+        u256,
+    },
 };
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -122,13 +126,29 @@ impl AsRef<[u8]> for PrivKey {
     }
 }
 
-impl Parse for PrivKey {
-    fn parse(p: &mut Parser) -> Result<Self> {
+impl PrivKey {
+    /// Parses the length-prefixed DER blob of a private key.
+    fn parse_der(p: &mut Parser) -> Result<Data> {
         let length = *parse!(p, CompactSize, "PrivKey size")?;
         if length != 214 && length != 279 {
             return Err(ParseErrorKind::InvalidPrivKeyLength(length).into());
         }
-        let data = parse!(p, data = length, "PrivKey")?;
+        parse!(p, data = length, "PrivKey")
+    }
+
+    /// Parses a private key that is stored without a checksum, as in a
+    /// `wkey` record, and gives it the checksum zcashd would store for it
+    /// under `pubkey`.
+    pub(crate) fn parse_unchecksummed(p: &mut Parser, pubkey: &PubKey) -> Result<Self> {
+        let data = Self::parse_der(p)?;
+        let hash = key_pair_checksum(pubkey, &data);
+        Ok(Self { data, hash })
+    }
+}
+
+impl Parse for PrivKey {
+    fn parse(p: &mut Parser) -> Result<Self> {
+        let data = Self::parse_der(p)?;
         let hash = parse!(p, "PrivKey hash")?;
         Ok(Self { data, hash })
     }

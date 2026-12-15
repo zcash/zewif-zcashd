@@ -1,3 +1,4 @@
+use ::sapling::zip32::ExtendedFullViewingKey;
 use hex::ToHex as _;
 use secrecy::SecretVec;
 use sha2::{Digest, Sha256};
@@ -5,7 +6,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
 };
-use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_protocol::consensus::NetworkType;
 use zeroize::Zeroizing;
 use zewif::{
     Bip39Mnemonic, Data, LegacySeed, Network, SeedFingerprint, TxId,
@@ -13,14 +14,16 @@ use zewif::{
 };
 
 use crate::{
-    DBValue, Error, ZcashdDump, ZcashdWallet, parse,
+    DBValue, Error, ZcashdDump, ZcashdWallet,
+    migrate::primitives::address_network_from_zewif,
+    parse,
     parser::prelude::*,
     zcashd_dump::DBKey,
     zcashd_wallet::{
-        Address, BlockLocator, ClientVersion, DecryptionError, KeyMetadata, MasterKeyParams,
-        MnemonicHDChain, NetworkInfo, RecipientAddress, RecipientMapping, UfvkFingerprint,
-        UnifiedAccountMetadata, UnifiedAccounts, UnifiedAddressMetadata, decrypt_master_key,
-        decrypt_secret,
+        Address, BlockLocator, ClientVersion, DecodedUfvk, DecryptionError, KeyMetadata,
+        MasterKeyParams, MnemonicHDChain, MnemonicSeed, NetworkInfo, RecipientAddress,
+        RecipientMapping, UfvkFingerprint, UnifiedAccountMetadata, UnifiedAccounts,
+        UnifiedAddressMetadata, WalletMnemonic, decrypt_master_key, decrypt_secret,
         orchard::OrchardNoteCommitmentTree,
         sapling::{SaplingKey, SaplingKeys, SaplingZPaymentAddress},
         sprout::{SproutKeys, SproutPaymentAddress, SproutSpendingKey},
@@ -52,7 +55,8 @@ pub enum EncryptedKeyPolicy {
     /// wallet is simply unused.
     Decrypt(SecretVec<u8>),
 
-    /// Skip any encrypted key material, migrating only the plaintext records.
+    /// Skip any encrypted key material, retaining the plaintext portions of
+    /// the wallet.
     /// For a caller who has lost their passphrase but still wants to recover
     /// everything the wallet holds in the clear (viewing keys, addresses,
     /// transactions, and any plaintext seeds).
@@ -120,6 +124,13 @@ pub struct ZcashdParser<'a> {
     policy: EncryptedKeyPolicy,
     /// The network to assume when the wallet has no `networkinfo` record.
     fallback_network: Option<Network>,
+}
+
+#[derive(Debug, Default)]
+struct SaplingViewingKeys {
+    keys: HashMap<SaplingIncomingViewingKey, ExtendedFullViewingKey>,
+    /// Required `sapzkeymeta` records for the skipped `csapzkey` records.
+    skipped_key_metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
 }
 
 impl<'a> ZcashdParser<'a> {
@@ -300,11 +311,14 @@ impl<'a> ZcashdParser<'a> {
         // sapzaddr
         let sapling_z_addresses = self.parse_sapling_z_addresses()?;
 
-        // sapextfvk
-        let sapling_extended_full_viewing_keys = self.parse_sapling_extended_full_viewing_keys()?;
-
-        // sapzkey
+        // sapzkey, csapzkey
         let sapling_keys = self.parse_sapling_keys(master_key)?;
+
+        // sapextfvk and the plaintext viewing keys of skipped csapzkey records
+        let SaplingViewingKeys {
+            keys: sapling_extended_full_viewing_keys,
+            skipped_key_metadata,
+        } = self.parse_sapling_extended_full_viewing_keys()?;
 
         // tx
         let transactions = self.parse_transactions(self.strict)?;
@@ -340,7 +354,8 @@ impl<'a> ZcashdParser<'a> {
         // unifiedfvk
 
         // unifiedaddrmeta
-        let unified_accounts = self.parse_unified_accounts()?;
+        let unified_accounts =
+            self.parse_unified_accounts(address_network_from_zewif(network_info.network()))?;
 
         // **mnemonicphrase**
         let mnemonic_phrase = self.parse_mnemonic_phrase(master_key)?;
@@ -373,7 +388,7 @@ impl<'a> ZcashdParser<'a> {
             min_version,
             legacy_hd_seed,
             mnemonic_hd_chain,
-            mnemonic_phrase,
+            None,
             network_info,
             orchard_note_commitment_tree,
             orderposnext,
@@ -387,7 +402,9 @@ impl<'a> ZcashdParser<'a> {
             unified_accounts,
             watch_scripts,
             witnesscachesize,
-        );
+        )
+        .with_parsed_mnemonic(mnemonic_phrase)
+        .with_skipped_sapling_key_metadata(skipped_key_metadata);
 
         Ok((wallet, self.unparsed_keys.borrow().clone()))
     }
@@ -545,8 +562,16 @@ impl<'a> ZcashdParser<'a> {
         let mut keys_map = HashMap::new();
         for (key, value) in key_records {
             let pubkey = parse!(buf = &key.data, PubKey, "pubkey")?;
+            // A `CWalletKey`: the serialization version, then the private
+            // key with no checksum after it.
             let mut parser = Parser::new(value.as_data());
-            let privkey = parse!(&mut parser, PrivKey, "privkey")?;
+            let _version = parse!(&mut parser, i32, "wkey version")?;
+            let privkey = PrivKey::parse_unchecksummed(&mut parser, &pubkey)?;
+            // zcashd loads the key with `CKey::Load`, which rejects a
+            // private key that does not derive the record's public key.
+            if !derived_pubkey_matches(&privkey.secp256k1_scalar()?, &pubkey) {
+                return Err(ParseError::from(ParseErrorKind::KeyPairMismatch).into());
+            }
             let time_created = parse!(&mut parser, SecondsSinceEpoch, "time_created")?;
             let time_expires = parse!(&mut parser, SecondsSinceEpoch, "time_expires")?;
             let comment = parse!(&mut parser, String, "comment")?;
@@ -577,10 +602,8 @@ impl<'a> ZcashdParser<'a> {
             if self.dump.has_keys_for_keyname("csapzkey") {
                 return match master_key {
                     Some(master_key) => self.parse_encrypted_sapling_keys(master_key),
-                    None => {
-                        self.skip_or_reject_encrypted(&["csapzkey", "sapzkeymeta"])?;
-                        Ok(SaplingKeys::new(keys_map))
-                    }
+                    None if self.skip_encrypted() => Ok(SaplingKeys::new(keys_map)),
+                    None => Err(Error::EncryptedWalletRequiresPassphrase),
                 };
             }
             return Ok(SaplingKeys::new(keys_map));
@@ -617,14 +640,12 @@ impl<'a> ZcashdParser<'a> {
         Ok(SaplingKeys::new(keys_map))
     }
 
-    fn parse_sapling_extended_full_viewing_keys(
-        &self,
-    ) -> Result<HashMap<SaplingIncomingViewingKey, ::sapling::zip32::ExtendedFullViewingKey>, Error> {
-        let mut viewing_keys = HashMap::new();
+    fn parse_sapling_extended_full_viewing_keys(&self) -> Result<SaplingViewingKeys, Error> {
+        let mut result = SaplingViewingKeys::default();
         for (key, value) in self.dump.records_for_keyname_or_empty("sapextfvk")? {
             let extfvk = parse!(
                 buf = &key.data,
-                ::sapling::zip32::ExtendedFullViewingKey,
+                ExtendedFullViewingKey,
                 "sapextfvk extended full viewing key"
             )?;
             // zcashd writes a single byte `'1'` (0x31) and treats any other
@@ -635,20 +656,32 @@ impl<'a> ZcashdParser<'a> {
             if marker != b'1' {
                 return Err(Error::UnexpectedSapExtFvkMarker(marker));
             }
-            let ivk = SaplingIncomingViewingKey::new(
-                extfvk
-                    .to_diversifiable_full_viewing_key()
-                    .to_ivk(::zip32::Scope::External)
-                    .to_repr(),
-            );
-            if viewing_keys.contains_key(&ivk) {
+            let ivk = sapling_extfvk_ivk(&extfvk);
+            if result.keys.insert(ivk, extfvk).is_some() {
                 return Err(Error::DuplicateSaplingExtFvk { ivk });
             }
-            viewing_keys.insert(ivk, extfvk);
 
             self.mark_key_parsed(&key);
         }
-        Ok(viewing_keys)
+        if self.skip_encrypted() {
+            for (key, value) in self.dump.records_for_keyname_or_empty("csapzkey")? {
+                let (ivk, extfvk) =
+                    parse_csapzkey_viewing_key(&key, &mut Parser::new(value.as_data()))?;
+                if result.keys.get(&ivk).is_some_and(|prior| prior != &extfvk) {
+                    return Err(Error::DuplicateSaplingExtFvk { ivk });
+                }
+
+                let metakey = DBKey::new("sapzkeymeta", &key.data);
+                let value = self.dump.value_for_key(&metakey)?;
+                let metadata = parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?;
+
+                result.keys.insert(ivk, extfvk);
+                result.skipped_key_metadata.insert(ivk, metadata);
+                self.mark_key_parsed(&key);
+                self.mark_key_parsed(&metakey);
+            }
+        }
+        Ok(result)
     }
 
     fn parse_sprout_keys(&self, _master_key: Option<&[u8; 32]>) -> Result<Option<SproutKeys>, Error> {
@@ -733,11 +766,12 @@ impl<'a> ZcashdParser<'a> {
         Ok(send_recipients)
     }
 
-    fn parse_unified_accounts(&self) -> Result<UnifiedAccounts, Error> {
-        if !self.dump.has_keys_for_keyname("unifiedaddrmeta") {
-            return Ok(UnifiedAccounts::none());
-        }
-        let address_metadata_records = self.dump.records_for_keyname("unifiedaddrmeta")?;
+    fn parse_unified_accounts(&self, wallet_network: NetworkType) -> Result<UnifiedAccounts, Error> {
+        // zcashd writes the three record families separately, so each is
+        // read whether or not the others are present.
+        let address_metadata_records = self
+            .dump
+            .records_for_keyname_or_empty("unifiedaddrmeta")?;
         let mut address_metadata = vec![];
         for (key, value) in address_metadata_records {
             let metadata = parse!(
@@ -779,10 +813,19 @@ impl<'a> ZcashdParser<'a> {
             )?;
             let fvk = parse!(
                 buf = value.as_data(),
-                UnifiedFullViewingKey,
+                DecodedUfvk,
                 "UnifiedFullViewingKey value"
             )?;
-            full_viewing_keys.insert(key_id, fvk);
+            if fvk.network != wallet_network {
+                return Err(Error::UfvkNetworkMismatch {
+                    expected: wallet_network,
+                    actual: fvk.network,
+                });
+            }
+            if key_id != fvk.fingerprint() {
+                return Err(Error::UfvkFingerprintMismatch);
+            }
+            full_viewing_keys.insert(key_id, fvk.key);
             self.mark_key_parsed(&key);
         }
 
@@ -794,7 +837,15 @@ impl<'a> ZcashdParser<'a> {
     }
 
     fn parse_hdseed(&self, master_key: Option<&[u8; 32]>) -> Result<Option<LegacySeed>, Error> {
-        if self.dump.has_value_for_keyname("hdseed") {
+        // The `hdseed` record is keyed by the seed's fingerprint, so it must
+        // be discovered through the keyname index; a keyname-only value
+        // lookup (`has_value_for_keyname`) never matches it.
+        //
+        // A wallet may hold both an `hdseed` and a `chdseed` record: zcashd
+        // up to v4.6 wrote `chdseed` on encryption without erasing `hdseed`.
+        // The plaintext record is used. The encrypted one must name the same
+        // seed and is decrypted unless the caller chose Skip.
+        if self.dump.has_keys_for_keyname("hdseed") {
             let (key, value) = self
                 .dump
                 .record_for_keyname("hdseed")?;
@@ -804,8 +855,30 @@ impl<'a> ZcashdParser<'a> {
             let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
             let seed_data = parse!(buf = &value, Data, "legacy seed data")?;
             self.mark_key_parsed(&key);
-            let seed = LegacySeed::from_vec(seed_data.into())
-                .map_err(|_| Error::InvalidLegacySeedLength)?;
+            let seed = checked_legacy_seed(seed_data.into(), key.data.as_slice(), "hdseed")?;
+            if self.dump.has_keys_for_keyname("chdseed") {
+                let (encrypted_key, encrypted_value) = self.dump.record_for_keyname("chdseed")?;
+                // Both records are keyed by the fingerprint of their seed.
+                if encrypted_key.data.as_slice() != key.data.as_slice() {
+                    return Err(Error::InconsistentKeyEncryption { keyname: "hdseed" });
+                }
+                if let Some(master_key) = master_key {
+                    let ciphertext = parse!(buf = &encrypted_value, Data, "chdseed ciphertext")?;
+                    let seed_bytes = decrypt_secret(
+                        master_key,
+                        ciphertext.as_slice(),
+                        encrypted_key.data.as_slice(),
+                    )?;
+                    checked_legacy_seed(
+                        seed_bytes.to_vec(),
+                        encrypted_key.data.as_slice(),
+                        "chdseed",
+                    )?;
+                } else if !self.skip_encrypted() {
+                    return Err(Error::EncryptedWalletRequiresPassphrase);
+                }
+                self.mark_key_parsed(&encrypted_key);
+            }
             Ok(Some(seed))
         } else if self.dump.has_keys_for_keyname("chdseed") {
             // An encrypted wallet stores its legacy HD seed as a `chdseed`
@@ -822,9 +895,7 @@ impl<'a> ZcashdParser<'a> {
             let ciphertext = parse!(buf = &value, Data, "chdseed ciphertext")?;
             let seed_bytes = decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
             self.mark_key_parsed(&key);
-            let seed = LegacySeed::from_vec(seed_bytes.to_vec())
-                .map_err(|_| Error::InvalidLegacySeedLength)?;
-            Ok(Some(seed))
+            checked_legacy_seed(seed_bytes.to_vec(), key.data.as_slice(), "chdseed").map(Some)
         } else {
             Ok(None)
         }
@@ -833,42 +904,53 @@ impl<'a> ZcashdParser<'a> {
     fn parse_mnemonic_phrase(
         &self,
         master_key: Option<&[u8; 32]>,
-    ) -> Result<Option<Bip39Mnemonic>, Error> {
+    ) -> Result<Option<WalletMnemonic>, Error> {
         // Absent in wallets predating zcashd's v4.7.0 mnemonic support.
-        if !self.dump.has_keys_for_keyname("mnemonicphrase") {
-            // An encrypted wallet stores its mnemonic as a `cmnemonicphrase`
-            // record; the AES IV is the seed's ZIP-32 fingerprint (the record
-            // key). The decrypted plaintext is a serialized `MnemonicSeed`,
-            // identical to a plaintext `mnemonicphrase` value.
-            if self.dump.has_keys_for_keyname("cmnemonicphrase") {
-                let Some(master_key) = master_key else {
-                    self.skip_or_reject_encrypted(&["cmnemonicphrase"])?;
-                    return Ok(None);
-                };
-                let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
-                // The record key is the 32-byte ZIP-32 seed fingerprint, used
-                // directly as the AES IV source (its first 16 bytes).
-                let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
-                let ciphertext = parse!(buf = &value, Data, "cmnemonicphrase ciphertext")?;
-                let plaintext =
-                    decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
-                let bip39_mnemonic =
-                    parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
-                self.mark_key_parsed(&key);
-                return Ok(Some(bip39_mnemonic));
-            }
-            return Ok(None);
+        let mut seed = None;
+        if self.dump.has_keys_for_keyname("mnemonicphrase") {
+            let (key, value) = self.dump.record_for_keyname("mnemonicphrase")?;
+            let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+            let mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
+            seed = Some(check_mnemonic_fingerprint(mnemonic, &fingerprint, "mnemonicphrase")?);
+            self.mark_key_parsed(&key);
         }
-        let (key, value) = self
-            .dump
-            .record_for_keyname("mnemonicphrase")?;
-        // The `mnemonicphrase` record is keyed by the seed's ZIP 32
-        // fingerprint; the same value is recorded in the mnemonic HD chain
-        // (`seed_fp`), which is the source used during migration.
-        let _fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
-        let bip39_mnemonic = parse!(buf = &value, Bip39Mnemonic, "mnemonic phrase")?;
+
+        if !self.dump.has_keys_for_keyname("cmnemonicphrase") {
+            return Ok(seed.map(WalletMnemonic::Seed));
+        }
+        let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
+        // The record key is the seed's ZIP 32 fingerprint.
+        let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+        // zcashd leaves `mnemonicphrase` in place when it writes
+        // `cmnemonicphrase`, so a wallet may hold both. They must name the
+        // same seed, and then the plaintext one is used.
+        if let Some(seed) = &seed
+            && &fingerprint != seed.fingerprint()
+        {
+            return Err(Error::InconsistentKeyEncryption {
+                keyname: "mnemonicphrase",
+            });
+        }
+        let Some(master_key) = master_key else {
+            if !self.skip_encrypted() {
+                return Err(Error::EncryptedWalletRequiresPassphrase);
+            }
+            self.mark_key_parsed(&key);
+            return Ok(Some(seed.map_or(
+                WalletMnemonic::Skipped(fingerprint),
+                WalletMnemonic::Seed,
+            )));
+        };
+
+        // The first 16 bytes of the record key supply the AES IV. The
+        // decrypted value has the same format as a plaintext
+        // `mnemonicphrase` value.
+        let ciphertext = parse!(buf = &value, Data, "cmnemonicphrase ciphertext")?;
+        let plaintext = decrypt_secret(master_key, ciphertext.as_slice(), key.data.as_slice())?;
+        let mnemonic = parse!(buf = &plaintext.as_slice(), Bip39Mnemonic, "mnemonic phrase")?;
+        let decrypted = check_mnemonic_fingerprint(mnemonic, &fingerprint, "cmnemonicphrase")?;
         self.mark_key_parsed(&key);
-        Ok(Some(bip39_mnemonic))
+        Ok(Some(WalletMnemonic::Seed(seed.unwrap_or(decrypted))))
     }
 
     fn parse_address_names(&self) -> Result<HashMap<Address, String>, Error> {
@@ -1076,10 +1158,9 @@ impl<'a> ZcashdParser<'a> {
     /// - `Reject`: fail — the wallet is encrypted but decryption was not asked for.
     /// - `Skip`: return `None`; the encrypted records are skipped downstream.
     ///
-    /// Returns `None` for an unencrypted wallet regardless of policy.
+    /// Returns `None` if there is no `mkey` record, regardless of policy.
     fn derive_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
         if !self.dump.has_keys_for_keyname("mkey") {
-            // Unencrypted wallet (a passphrase, if supplied, is simply unused).
             return Ok(None);
         }
 
@@ -1171,15 +1252,8 @@ impl<'a> ZcashdParser<'a> {
     fn parse_encrypted_sapling_keys(&self, master_key: &[u8; 32]) -> Result<SaplingKeys, Error> {
         let mut keys_map = HashMap::new();
         for (key, value) in self.dump.records_for_keyname("csapzkey")? {
-            let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "ivk")?;
-            // The value is the extended full viewing key followed by the
-            // encrypted extended spending key.
             let mut p = Parser::new(value.as_data());
-            let extfvk = parse!(
-                &mut p,
-                ::sapling::zip32::ExtendedFullViewingKey,
-                "csapzkey extfvk"
-            )?;
+            let (ivk, extfvk) = parse_csapzkey_viewing_key(&key, &mut p)?;
             let ciphertext = parse!(&mut p, Data, "csapzkey ciphertext")?;
 
             let metakey = DBKey::new("sapzkeymeta", &key.data);
@@ -1200,7 +1274,7 @@ impl<'a> ZcashdParser<'a> {
             // `DecryptSaplingSpendingKey` check).
             #[allow(deprecated)]
             let derived_extfvk = extsk.to_extended_full_viewing_key();
-            if extfvk_bytes(&derived_extfvk) != extfvk_bytes(&extfvk) {
+            if derived_extfvk != extfvk {
                 return Err(Error::CorruptedEncryptedKey {
                     keyname: "csapzkey",
                 });
@@ -1216,6 +1290,29 @@ impl<'a> ZcashdParser<'a> {
     }
 }
 
+fn sapling_extfvk_ivk(extfvk: &ExtendedFullViewingKey) -> SaplingIncomingViewingKey {
+    SaplingIncomingViewingKey::new(
+        extfvk
+            .to_diversifiable_full_viewing_key()
+            .to_ivk(::zip32::Scope::External)
+            .to_repr(),
+    )
+}
+
+/// Read the plaintext prefix of a `csapzkey` value, leaving the parser
+/// positioned at the encrypted extended spending key.
+fn parse_csapzkey_viewing_key(
+    key: &DBKey,
+    value: &mut Parser<'_>,
+) -> Result<(SaplingIncomingViewingKey, ExtendedFullViewingKey), Error> {
+    let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "csapzkey ivk")?;
+    let extfvk = parse!(value, ExtendedFullViewingKey, "csapzkey extfvk")?;
+    if sapling_extfvk_ivk(&extfvk) != ivk {
+        return Err(Error::SaplingViewingKeyMismatch);
+    }
+    Ok((ivk, extfvk))
+}
+
 /// Double SHA-256, as used by `zcashd` to derive the AES IV for an encrypted
 /// transparent key from its public key (`CPubKey::GetHash`).
 fn sha256d(bytes: &[u8]) -> [u8; 32] {
@@ -1225,7 +1322,7 @@ fn sha256d(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// The 169-byte ZIP-32 serialization of a Sapling extended full viewing key.
-fn extfvk_bytes(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> Vec<u8> {
+fn extfvk_bytes(extfvk: &ExtendedFullViewingKey) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(169);
     extfvk
         .write(&mut bytes)
@@ -1238,7 +1335,7 @@ fn extfvk_bytes(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> Vec<u8> {
 /// (`SaplingFullViewingKey::GetFingerprint`). It is BLAKE2b-256 of the 96-byte
 /// full viewing key (bytes `[41..137]` of the 169-byte extended FVK
 /// serialization) personalized with `ZcashSaplingFVFP`.
-fn sapling_fvk_fingerprint(extfvk: &::sapling::zip32::ExtendedFullViewingKey) -> [u8; 32] {
+fn sapling_fvk_fingerprint(extfvk: &ExtendedFullViewingKey) -> [u8; 32] {
     let fvk = &extfvk_bytes(extfvk)[41..137];
     let hash = blake2b_simd::Params::new()
         .hash_length(32)
@@ -1247,6 +1344,40 @@ fn sapling_fvk_fingerprint(extfvk: &::sapling::zip32::ExtendedFullViewingKey) ->
     let mut out = [0u8; 32];
     out.copy_from_slice(hash.as_bytes());
     out
+}
+
+/// Validates a mnemonic phrase and checks that its record is keyed by the ZIP 32
+/// fingerprint of the seed it derives, as zcashd does when loading the record.
+fn check_mnemonic_fingerprint(
+    mnemonic: Bip39Mnemonic,
+    fingerprint: &SeedFingerprint,
+    keyname: &'static str,
+) -> Result<MnemonicSeed, Error> {
+    let seed = MnemonicSeed::from_mnemonic(mnemonic)
+        .map_err(|source| Error::InvalidMnemonic { keyname, source })?;
+    if fingerprint != seed.fingerprint() {
+        return Err(Error::MnemonicFingerprintMismatch { keyname });
+    }
+    Ok(seed)
+}
+
+/// The legacy HD seed of a record keyed by `fingerprint`.
+///
+/// zcashd rejects a seed record whose key is not the ZIP 32 fingerprint of
+/// its seed, and so does this function, with
+/// [`Error::LegacySeedFingerprintMismatch`].
+fn checked_legacy_seed(
+    seed_bytes: Vec<u8>,
+    fingerprint: &[u8],
+    keyname: &'static str,
+) -> Result<LegacySeed, Error> {
+    let seed = LegacySeed::from_vec(seed_bytes).map_err(|_| Error::InvalidLegacySeedLength)?;
+    let derived = ::zip32::fingerprint::SeedFingerprint::from_seed(seed.as_slice())
+        .ok_or(Error::InvalidLegacySeedLength)?;
+    if derived.to_bytes().as_slice() != fingerprint {
+        return Err(Error::LegacySeedFingerprintMismatch { keyname });
+    }
+    Ok(seed)
 }
 
 /// Whether a 32-byte secp256k1 scalar derives the given public key, used to
@@ -1269,6 +1400,8 @@ mod tests {
     use std::collections::HashMap;
 
     use ::sapling::zip32::ExtendedSpendingKey;
+    use zcash_keys::keys::UnifiedSpendingKey;
+    use zcash_protocol::consensus::TestNetwork;
     use zewif::{Data, Network, sapling::SaplingIncomingViewingKey};
 
     use super::*;
@@ -1313,6 +1446,103 @@ mod tests {
         assert_eq!(parsed_ivk, expected_ivk);
     }
 
+    #[test]
+    fn skipped_csapzkey_merges_with_its_sapextfvk() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let bytes = extfvk_bytes(&extfvk);
+        let ivk = sapling_extfvk_ivk(&extfvk);
+        let dump = dump_with_records(vec![
+            (make_bdb_key("sapextfvk", &bytes), Data::from_slice(b"1")),
+            (make_bdb_key("csapzkey", ivk.as_bytes()), Data::from_slice(&bytes)),
+            (
+                make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+                Data::from_slice(&[0; 12]),
+            ),
+        ]);
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
+
+        let parsed = parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        assert_eq!(parsed.keys, HashMap::from([(ivk, extfvk)]));
+        assert!(parsed.skipped_key_metadata.contains_key(&ivk));
+        assert!(parser.unparsed_keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn skipped_csapzkey_rejects_a_mismatched_ivk() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let dump = dump_with_records(vec![(
+            make_bdb_key("csapzkey", &[0; 32]),
+            Data::from_slice(&extfvk_bytes(&extfvk)),
+        )]);
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
+
+        assert!(matches!(
+            parser.parse_sapling_extended_full_viewing_keys(),
+            Err(Error::SaplingViewingKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn skipped_csapzkey_requires_and_marks_only_matching_metadata() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let ivk = sapling_extfvk_ivk(&extfvk);
+        let mut value = extfvk_bytes(&extfvk);
+        value.push(0); // Empty ciphertext; the missing metadata fails first.
+        let records = vec![
+            (
+                make_bdb_key("csapzkey", ivk.as_bytes()),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("sapzkeymeta", &[0; 32]),
+                Data::from_slice(&[0; 12]),
+            ),
+        ];
+        let options = || ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip);
+        let metakey = DBKey::new("sapzkeymeta", Data::from_slice(ivk.as_bytes()));
+        let missing_metadata = crate::DumpError::RecordNotFound {
+            key: metakey.to_string(),
+        };
+        let expect_missing_metadata = |error| match error {
+            Error::Dump(error) => assert_eq!(error, missing_metadata),
+            other => panic!("expected missing metadata, got {other:?}"),
+        };
+
+        let dump = dump_with_records(records.clone());
+        let parser = ZcashdParser::new(&dump, options());
+        expect_missing_metadata(parser.parse_sapling_extended_full_viewing_keys().unwrap_err());
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        expect_missing_metadata(parser.parse_encrypted_sapling_keys(&[0; 32]).unwrap_err());
+
+        let mut records = records;
+        records.push((
+            make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+            Data::from_slice(&[0; 12]),
+        ));
+        let dump = dump_with_records(records);
+        let parser = ZcashdParser::new(&dump, options());
+        parser.parse_sapling_keys(None).unwrap();
+        let parsed = parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        assert_eq!(parsed.skipped_key_metadata.len(), 1);
+        assert!(parsed.skipped_key_metadata.contains_key(&ivk));
+        assert_eq!(
+            *parser.unparsed_keys.borrow(),
+            HashSet::from([DBKey::new("sapzkeymeta", Data::from_slice(&[0; 32]))])
+        );
+    }
+
     /// Serializes a BDB key as a length-prefixed keyname followed by raw key
     /// bytes — the exact wire format `ZcashdDump::from_bdb_dump` consumes.
     /// Only the keynames used by these tests are short enough that
@@ -1344,6 +1574,390 @@ mod tests {
         ZcashdDump::from_bdb_dump(&bdb, true).expect("from_bdb_dump")
     }
 
+    fn minimal_pre_v5_wallet_records() -> Vec<(Data, Data)> {
+        let version = pre_v5().version().to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let (pubkey, _) = wkey_record([0x07; 32], [0x07; 32]);
+        vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
+        ]
+    }
+
+    #[test]
+    fn sapling_change_keys_get_coverage_from_retained_accounts() {
+        use zcash_address::ToAddress;
+        use zcash_keys::constants::testnet::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY;
+        use zewif::{AccountPurpose, AccountViewingKey, BlockHeight, KeyScope, ProtocolAddress};
+
+        let usk = UnifiedSpendingKey::from_seed(&TestNetwork, &[0; 32], ::zip32::AccountId::ZERO)
+            .unwrap();
+        let parent = usk.sapling().unwrap();
+        let change = parent.derive_internal().unwrap();
+        let grandchild = change.derive_internal().unwrap();
+        #[allow(deprecated)]
+        let efvks =
+            [parent, &change, &grandchild].map(ExtendedSpendingKey::to_extended_full_viewing_key);
+        let encodings = efvks.each_ref().map(|efvk| {
+            zcash_keys::encoding::encode_extended_full_viewing_key(
+                HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
+                efvk,
+            )
+        });
+        let addresses = efvks.each_ref().map(|efvk| {
+            efvk.to_diversifiable_full_viewing_key()
+                .default_address()
+                .1
+                .to_bytes()
+        });
+
+        let wallet_records = minimal_pre_v5_wallet_records();
+        let ufvk_encoding = usk
+            .to_unified_full_viewing_key()
+            .encode(&TestNetwork)
+            .unwrap();
+        let mut ufvk_value = Vec::new();
+        zcash_encoding::Vector::write_bytes(&mut ufvk_value, ufvk_encoding.as_bytes()).unwrap();
+        let ufvk_fingerprint = hex::decode(TESTNET_UFVK_FINGERPRINT_HEX).unwrap();
+
+        for (spending, owners, orphaned_ufvk) in [
+            ([true, true, true], [0, 0, 2], false),
+            ([false, false, false], [0, 0, 2], false),
+            ([true, true, false], [0, 0, 2], false),
+            // A view-only parent cannot claim its spendable child.
+            ([false, true, false], [0, 1, 1], false),
+            // The orphaned UFVK owns its receiver and change keys.
+            ([true, true, true], [0, 0, 2], true),
+        ] {
+            let mut records = wallet_records.clone();
+            if orphaned_ufvk {
+                records.push((
+                    make_bdb_key("unifiedfvk", &ufvk_fingerprint),
+                    Data::from_slice(&ufvk_value),
+                ));
+            }
+            for (idx, extsk) in [parent, &change, &grandchild].into_iter().enumerate() {
+                let efvk = &efvks[idx];
+                let ivk = sapling_extfvk_ivk(efvk);
+                if spending[idx] {
+                    records.extend([
+                        (
+                            make_bdb_key("sapzkey", ivk.as_bytes()),
+                            Data::from_slice(&extsk.to_bytes()),
+                        ),
+                        (
+                            make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+                            Data::from_slice(&[0; 12]),
+                        ),
+                    ]);
+                } else {
+                    records.push((
+                        make_bdb_key("sapextfvk", &extfvk_bytes(efvk)),
+                        Data::from_slice(b"1"),
+                    ));
+                }
+                records.push((
+                    make_bdb_key("sapzaddr", &addresses[idx]),
+                    Data::from_slice(ivk.as_bytes()),
+                ));
+            }
+            let dump = dump_with_records(records);
+            let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new().fallback_network(Network::Testnet),
+            )
+            .expect("the wallet parses");
+            assert!(unparsed.is_empty());
+
+            let document =
+                crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).unwrap();
+            let accounts = document.wallets()[0].accounts();
+            assert_eq!(
+                accounts.len(),
+                3,
+                "two Sapling accounts and the legacy account"
+            );
+            for (idx, owner) in owners.into_iter().enumerate() {
+                let encoded_address = zcash_address::ZcashAddress::from_sapling(
+                    zcash_protocol::consensus::NetworkType::Test,
+                    addresses[idx],
+                )
+                .to_string();
+                let (account, address) = accounts
+                    .iter()
+                    .flat_map(|account| {
+                        account.addresses().iter().map(move |address| (account, address))
+                    })
+                    .find(|(_, address)| {
+                        matches!(address.address(), ProtocolAddress::Sapling(s) if s.address() == encoded_address)
+                    })
+                    .expect("each Sapling address remains covered");
+                if orphaned_ufvk && owner == 0 {
+                    assert!(matches!(
+                        account.viewing_key(),
+                        AccountViewingKey::Ufvk(ufvk) if ufvk.encoding() == ufvk_encoding
+                    ));
+                    assert_eq!(account.purpose(), None);
+                } else {
+                    assert!(matches!(
+                        account.viewing_key(),
+                        AccountViewingKey::SaplingExtFvk(efvk) if efvk.encoding() == encodings[owner]
+                    ));
+                    assert_eq!(
+                        account.purpose(),
+                        Some(if spending[owner] {
+                            AccountPurpose::Spending
+                        } else {
+                            AccountPurpose::ViewOnly
+                        })
+                    );
+                }
+                assert_eq!(
+                    address.scope(),
+                    Some(if owner == idx {
+                        KeyScope::External
+                    } else {
+                        KeyScope::Internal
+                    })
+                );
+            }
+        }
+    }
+
+    /// The zcashd UFVK ID of testnet account zero from the all-zero 32-byte seed.
+    const TESTNET_UFVK_FINGERPRINT_HEX: &str =
+        "4731ce255fd2841fd9fed45720e2534333e1108935a280e907609a72998690e9";
+
+    /// Regression: the `hdseed` record is keyed by the seed's fingerprint,
+    /// not by the bare keyname. It was previously looked up as a
+    /// keyname-only singleton, which never matches, silently dropping the
+    /// legacy HD seed of every unencrypted pre-v4.7.0 wallet.
+    #[test]
+    fn fingerprint_keyed_hdseed_is_parsed() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a 32-byte seed has a fingerprint")
+            .to_bytes();
+        // The record value is the seed as a length-prefixed byte vector.
+        let mut value = Vec::with_capacity(33);
+        value.push(32);
+        value.extend_from_slice(&seed);
+        let dump = dump_with_records(vec![(
+            make_bdb_key("hdseed", &fingerprint),
+            Data::from_slice(&value),
+        )]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        let parsed = parser
+            .parse_hdseed(None)
+            .expect("parses")
+            .expect("the legacy HD seed is present");
+        assert_eq!(parsed.as_slice(), &seed);
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "the hdseed record is accounted as parsed"
+        );
+    }
+
+    /// zcashd up to v4.6 leaves the `hdseed` record in place when it writes
+    /// `chdseed`. Without a master key, only Skip can recover the plaintext
+    /// seed from a matching pair.
+    #[test]
+    fn hdseed_alongside_chdseed_without_master_key_requires_skip() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a valid seed length")
+            .to_bytes();
+        let mut value = vec![32];
+        value.extend_from_slice(&seed);
+        let dump = dump_with_records(vec![
+            (
+                make_bdb_key("hdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("chdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+        ]);
+
+        for policy in [
+            EncryptedKeyPolicy::Reject,
+            EncryptedKeyPolicy::Decrypt(SecretVec::new(b"passphrase".to_vec())),
+        ] {
+            let parser = ZcashdParser::new(&dump, ParseOptions::new().encrypted_key_policy(policy));
+            let master_key = parser.derive_master_key().expect("no mkey record");
+            assert!(matches!(
+                parser.parse_hdseed(master_key.as_deref()),
+                Err(Error::EncryptedWalletRequiresPassphrase)
+            ));
+        }
+
+        let parser = ZcashdParser::new(
+            &dump,
+            ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
+        );
+        let parsed = parser.parse_hdseed(None).expect("parses");
+        assert_eq!(parsed.map(|s| s.as_slice().to_vec()), Some(seed.to_vec()));
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "both seed records are accounted for"
+        );
+    }
+
+    /// An `hdseed` and a `chdseed` record keyed by different fingerprints
+    /// hold different seeds, which zcashd never writes.
+    #[test]
+    fn hdseed_alongside_a_chdseed_for_another_seed_is_rejected() {
+        let seed = [0xA5u8; 32];
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+            .expect("a valid seed length")
+            .to_bytes();
+        let mut value = vec![32];
+        value.extend_from_slice(&seed);
+        let dump = dump_with_records(vec![
+            (
+                make_bdb_key("hdseed", &fingerprint),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("chdseed", &[0xBBu8; 32]),
+                Data::from_slice(&value),
+            ),
+        ]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(matches!(
+            parser.parse_hdseed(None),
+            Err(Error::InconsistentKeyEncryption { keyname: "hdseed" })
+        ));
+    }
+
+    /// zcashd rejects an `hdseed` record whose key is not the fingerprint of
+    /// its seed, so the parser does too.
+    #[test]
+    fn hdseed_keyed_by_another_fingerprint_is_rejected() {
+        let mut value = vec![32];
+        value.extend_from_slice(&[0xA5u8; 32]);
+        let dump = dump_with_records(vec![(
+            make_bdb_key("hdseed", &[0xBBu8; 32]),
+            Data::from_slice(&value),
+        )]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(matches!(
+            parser.parse_hdseed(None),
+            Err(Error::LegacySeedFingerprintMismatch { keyname: "hdseed" })
+        ));
+    }
+
+    /// A `wkey` record is a serialized `CWalletKey`: a version, the private
+    /// key with no checksum, two timestamps and a comment.
+    #[test]
+    fn wkey_record_exports_both_address_and_spending_key() {
+        use zewif::{BlockHeight, KeyScope, ProtocolAddress, Secrets};
+
+        let scalar = [0x07; 32];
+        let (pubkey, value) = wkey_record(scalar, scalar);
+        let version = pre_v5().version().to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let dump = dump_with_records(vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&pubkey)),
+            (make_bdb_key("wkey", &pubkey), value),
+        ]);
+
+        let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+            &dump,
+            ParseOptions::new().fallback_network(Network::Testnet),
+        )
+        .expect("the wallet with a wkey record parses");
+        assert!(unparsed.is_empty());
+        assert_eq!(wallet.keys().keypairs().count(), 0);
+
+        let document = crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None)
+            .expect("the wallet migrates");
+        let [account] = document.wallets()[0].accounts().as_slice() else {
+            panic!("expected only the legacy account");
+        };
+        let [address] = account.addresses() else {
+            panic!("expected one address from the wkey record");
+        };
+        let ProtocolAddress::Transparent(transparent) = address.address() else {
+            panic!("expected a transparent address");
+        };
+        assert_eq!(address.scope(), Some(KeyScope::Foreign));
+        assert!(matches!(
+            transparent.spend_authority(),
+            Some(zewif::transparent::TransparentSpendAuthority::Imported)
+        ));
+        assert_eq!(transparent.pubkey().unwrap().as_slice(), &pubkey[1..]);
+
+        let Some(Secrets::Plain(store)) = document.secrets() else {
+            panic!("expected a secret store");
+        };
+        let [entry] = store.transparent_keys() else {
+            panic!("expected one spending key from the wkey record");
+        };
+        assert_eq!(entry.pubkey().as_slice(), &pubkey[1..]);
+        let wif = bs58::decode(entry.spending_key().encoding())
+            .with_check(Some(0xEF))
+            .into_vec()
+            .expect("valid testnet WIF");
+        assert_eq!(&wif[1..33], &scalar);
+        assert_eq!(&wif[33..], &[0x01], "compressed WIF");
+    }
+
+    /// zcashd rejects a `wkey` whose private key does not derive the public
+    /// key the record is stored under.
+    #[test]
+    fn wkey_record_for_another_public_key_is_rejected() {
+        let (pubkey, value) = wkey_record([0x07u8; 32], [0x08u8; 32]);
+        let dump = dump_with_records(vec![(make_bdb_key("wkey", &pubkey), value)]);
+
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        assert!(parser.parse_wallet_keys().is_err());
+    }
+
+    /// The key data and value of a `wkey` record that is stored under the
+    /// public key of `pubkey_secret` and holds the private key `stored_secret`.
+    fn wkey_record(pubkey_secret: [u8; 32], stored_secret: [u8; 32]) -> (Vec<u8>, Data) {
+        let pubkey = secp256k1::PublicKey::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes(pubkey_secret).expect("a valid secret key"),
+        )
+        .serialize();
+        let mut key_data = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        key_data.extend_from_slice(&pubkey);
+
+        // A 214-byte SEC1 `ECPrivateKey`, the size zcashd writes for a
+        // compressed key: the header and scalar, then padding that stands in
+        // for the curve parameters and public key.
+        let mut der = vec![0x30, 0x81, 0xD3, 0x02, 0x01, 0x01, 0x04, 0x20];
+        der.extend_from_slice(&stored_secret);
+        der.resize(WKEY_TEST_DER_LEN, 0xAA);
+
+        let mut value = WKEY_TEST_VERSION.to_le_bytes().to_vec();
+        value.push(WKEY_TEST_DER_LEN as u8);
+        value.extend_from_slice(&der);
+        value.extend_from_slice(&0i64.to_le_bytes()); // nTimeCreated
+        value.extend_from_slice(&0i64.to_le_bytes()); // nTimeExpires
+        value.push(0); // an empty comment
+        (key_data, Data::from_slice(&value))
+    }
+
+    /// The length of the DER private key zcashd stores for a compressed key.
+    /// It is below 253, so its length prefix is one byte.
+    const WKEY_TEST_DER_LEN: usize = 214;
+
+    /// A zcashd client version, as the `nVersion` a `CWalletKey` records.
+    const WKEY_TEST_VERSION: i32 = 5_000_050;
+
     /// A client version predating the zcashd 5.0.0 record requirements.
     fn pre_v5() -> ClientVersion {
         ClientVersion::from_integer(4_070_050)
@@ -1353,6 +1967,379 @@ mod tests {
     /// `orchard_note_commitment_tree`, and transparent key records.
     fn v5() -> ClientVersion {
         ClientVersion::from_integer(5_000_050)
+    }
+
+    /// The language (0 for English) followed by a CompactSize-prefixed phrase.
+    fn english_mnemonic_value(phrase: &str) -> Vec<u8> {
+        assert!(phrase.len() < 253, "test helper only supports short phrases");
+        let mut value = 0u32.to_le_bytes().to_vec();
+        value.push(phrase.len() as u8);
+        value.extend_from_slice(phrase.as_bytes());
+        value
+    }
+
+    /// A `mnemonicphrase` record is accepted when it is keyed by the
+    /// fingerprint of the seed its phrase derives, and rejected otherwise, as
+    /// zcashd rejects it.
+    #[test]
+    fn mnemonicphrase_is_checked_against_its_record_fingerprint() {
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_entropy(vec![0u8; 32])
+            .expect("32 bytes of entropy");
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
+            .expect("a BIP-39 seed has a fingerprint")
+            .to_bytes();
+        let phrase = mnemonic.phrase();
+        let value = english_mnemonic_value(phrase);
+        let parse_keyed_by = |key: &[u8; 32]| {
+            let dump = dump_with_records(vec![(
+                make_bdb_key("mnemonicphrase", key),
+                Data::from_slice(&value),
+            )]);
+            ZcashdParser::new(&dump, ParseOptions::new())
+                .parse_mnemonic_phrase(None)
+        };
+
+        assert!(matches!(
+            parse_keyed_by(&fingerprint),
+            Ok(Some(WalletMnemonic::Seed(seed))) if seed.mnemonic().mnemonic() == phrase
+        ));
+        assert!(matches!(
+            parse_keyed_by(&[0xBBu8; 32]),
+            Err(Error::MnemonicFingerprintMismatch {
+                keyname: "mnemonicphrase"
+            })
+        ));
+    }
+
+    /// zcashd leaves the `mnemonicphrase` record in place when it writes
+    /// `cmnemonicphrase`. Without a master key, only Skip can recover the
+    /// plaintext phrase from a matching pair. Different fingerprints
+    /// indicate inconsistent seeds.
+    #[test]
+    fn mnemonicphrase_alongside_cmnemonicphrase_must_name_the_same_seed() {
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_entropy(vec![0u8; 32])
+            .expect("32 bytes of entropy");
+        let fingerprint = ::zip32::fingerprint::SeedFingerprint::from_seed(&mnemonic.to_seed(""))
+            .expect("a BIP-39 seed has a fingerprint")
+            .to_bytes();
+        let phrase = mnemonic.phrase();
+        let value = english_mnemonic_value(phrase);
+        let dump_with_encrypted_keyed_by = |key: &[u8; 32]| {
+            dump_with_records(vec![
+                (
+                    make_bdb_key("mnemonicphrase", &fingerprint),
+                    Data::from_slice(&value),
+                ),
+                // The encrypted value is unused without a master key.
+                (
+                    make_bdb_key("cmnemonicphrase", key),
+                    Data::from_slice(&value),
+                ),
+            ])
+        };
+        let skip = || ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip);
+
+        let dump = dump_with_encrypted_keyed_by(&fingerprint);
+        for policy in [
+            EncryptedKeyPolicy::Reject,
+            EncryptedKeyPolicy::Decrypt(SecretVec::new(b"passphrase".to_vec())),
+        ] {
+            let parser = ZcashdParser::new(&dump, ParseOptions::new().encrypted_key_policy(policy));
+            let master_key = parser.derive_master_key().expect("no mkey record");
+            assert!(matches!(
+                parser.parse_mnemonic_phrase(master_key.as_deref()),
+                Err(Error::EncryptedWalletRequiresPassphrase)
+            ));
+        }
+
+        let parser = ZcashdParser::new(&dump, skip());
+        assert!(matches!(
+            parser.parse_mnemonic_phrase(None),
+            Ok(Some(WalletMnemonic::Seed(seed))) if seed.mnemonic().mnemonic() == phrase
+        ));
+        assert!(
+            parser.unparsed_keys.borrow().is_empty(),
+            "both mnemonic records are accounted for"
+        );
+
+        let dump = dump_with_encrypted_keyed_by(&[0xBBu8; 32]);
+        assert!(matches!(
+            ZcashdParser::new(&dump, skip()).parse_mnemonic_phrase(None),
+            Err(Error::InconsistentKeyEncryption {
+                keyname: "mnemonicphrase"
+            })
+        ));
+    }
+
+    #[test]
+    fn invalid_mnemonic_records_are_rejected_with_or_without_encryption() {
+        use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+        use crate::zcashd_wallet::MnemonicSeedError;
+
+        let mut master_key = [0; 32];
+        getrandom::fill(&mut master_key).expect("random test master key");
+        for phrase in ["", "not a BIP-39 phrase"] {
+            let mut fingerprint = [0; 32];
+            getrandom::fill(&mut fingerprint).expect("random test record fingerprint");
+            let iv: [u8; 16] = fingerprint[..16].try_into().unwrap();
+            let value = english_mnemonic_value(phrase);
+            let mut buffer = [0; 64];
+            let ciphertext = cbc::Encryptor::<aes::Aes256>::new(&master_key.into(), &iv.into())
+                .encrypt_padded_b2b::<Pkcs7>(&value, &mut buffer)
+                .expect("the padded test phrase fits in the buffer");
+            let mut encrypted_value = vec![ciphertext.len() as u8];
+            encrypted_value.extend_from_slice(ciphertext);
+
+            for (keyname, value, key) in [
+                ("mnemonicphrase", value, None),
+                ("cmnemonicphrase", encrypted_value, Some(&master_key)),
+            ] {
+                let dump = dump_with_records(vec![(
+                    make_bdb_key(keyname, &fingerprint),
+                    Data::from_slice(&value),
+                )]);
+                assert!(matches!(
+                    ZcashdParser::new(&dump, ParseOptions::new()).parse_mnemonic_phrase(key),
+                    Err(Error::InvalidMnemonic {
+                        keyname: record,
+                        source: MnemonicSeedError::InvalidPhrase,
+                    }) if record == keyname
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_seed_fallback_checks_both_mnemonic_record_fingerprints() {
+        use zewif::{AccountViewingKey, BlockHeight, ProtocolAddress, Secrets, SeedMaterial};
+
+        let legacy_seed = [0xA5; 32];
+        let fingerprint = |seed: &[u8]| {
+            zip32::fingerprint::SeedFingerprint::from_seed(seed)
+                .unwrap()
+                .to_bytes()
+        };
+        let english = bip0039::Mnemonic::<bip0039::English>::from_entropy(legacy_seed).unwrap();
+        let spanish = bip0039::Mnemonic::<bip0039::Spanish>::from_entropy(legacy_seed).unwrap();
+        let matching = fingerprint(&english.to_seed(""));
+        let other = fingerprint(&spanish.to_seed(""));
+
+        let spending_key = UnifiedSpendingKey::from_seed(
+            &TestNetwork,
+            &english.to_seed(""),
+            ::zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let spending_key = spending_key.sapling().unwrap();
+        let dfvk = spending_key.to_diversifiable_full_viewing_key();
+        let ivk = dfvk.to_ivk(::zip32::Scope::External).to_repr();
+        let mut sapling_metadata = 10i32.to_le_bytes().to_vec();
+        sapling_metadata.extend_from_slice(&0i64.to_le_bytes());
+        zcash_encoding::Vector::write_bytes(&mut sapling_metadata, b"m/32'/1'/0'").unwrap();
+        sapling_metadata.extend_from_slice(&matching);
+
+        let version = 4_070_050u32.to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let pubkey = secp256k1::PublicKey::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes([0x07; 32]).unwrap(),
+        )
+        .serialize();
+        let mut defaultkey = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        defaultkey.extend_from_slice(&pubkey);
+        let mut hdseed = vec![32];
+        hdseed.extend_from_slice(&legacy_seed);
+        let wallet_records = vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&defaultkey)),
+            (
+                make_bdb_key("hdseed", &fingerprint(&legacy_seed)),
+                Data::from_slice(&hdseed),
+            ),
+            (
+                make_bdb_key("sapzkey", &ivk),
+                Data::from_slice(&spending_key.to_bytes()),
+            ),
+            (
+                make_bdb_key("sapzkeymeta", &ivk),
+                Data::from_slice(&sapling_metadata),
+            ),
+        ];
+
+        for (encrypted, chain, expect_mnemonic, expect_default_address) in [
+            // A synthesized mnemonic is not evidence of a recorded one.
+            (None, None, true, true),
+            (None, Some(matching), true, false),
+            (Some(matching), None, true, false),
+            (Some(other), None, false, true),
+            (Some(other), Some(matching), false, false),
+            (Some(matching), Some(other), false, true),
+            (Some(matching), Some(matching), true, false),
+        ] {
+            let mut records = wallet_records.clone();
+            if let Some(encrypted) = encrypted {
+                records.push((
+                    make_bdb_key("cmnemonicphrase", &encrypted),
+                    Data::from_slice(&[0]), // Unused ciphertext.
+                ));
+            }
+            if let Some(chain) = chain {
+                let mut value = 1i32.to_le_bytes().to_vec();
+                value.extend_from_slice(&chain);
+                value.extend_from_slice(&[0; 25]); // Time, counters and backup flag.
+                records.push((
+                    make_bdb_key("mnemonichdchain", &[]),
+                    Data::from_slice(&value),
+                ));
+            }
+            let dump = dump_with_records(records);
+            let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new()
+                    .fallback_network(Network::Testnet)
+                    .encrypted_key_policy(EncryptedKeyPolicy::Skip),
+            )
+            .expect("the synthetic wallet parses without a passphrase");
+            assert!(unparsed.is_empty());
+            assert!(wallet.mnemonic_seed().unwrap().is_none());
+
+            let document = crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).unwrap();
+            let accounts = document.wallets()[0].accounts();
+            let legacy = accounts.last().unwrap();
+            assert_eq!(
+                matches!(legacy.viewing_key(), AccountViewingKey::Ufvk(_)),
+                expect_mnemonic
+            );
+            let Some(Secrets::Plain(store)) = document.secrets() else {
+                panic!("the raw legacy seed is exported");
+            };
+            assert!(store.seeds().iter().any(|entry| {
+                matches!(entry.material(), SeedMaterial::LegacySeed(seed) if seed.as_slice() == legacy_seed)
+            }));
+            assert_eq!(
+                store.seeds().iter().any(|entry| {
+                    matches!(entry.material(), SeedMaterial::Bip39Mnemonic(_))
+                }),
+                expect_mnemonic
+            );
+            assert_eq!(
+                accounts.iter().flat_map(|account| account.addresses()).any(
+                    |address| matches!(address.address(), ProtocolAddress::Sapling(_))
+                ),
+                expect_default_address,
+            );
+        }
+    }
+
+    /// A `unifiedfvk` record is read when the wallet has neither a
+    /// `unifiedaccount` nor a `unifiedaddrmeta` record, which is what zcashd
+    /// leaves behind when it is interrupted while creating its first account.
+    #[test]
+    fn unifiedfvk_is_parsed_without_its_metadata_records() {
+        use zcash_address::unified::{Encoding, Ufvk};
+
+        let ufvk =
+            UnifiedSpendingKey::from_seed(&TestNetwork, &[0u8; 32], ::zip32::AccountId::ZERO)
+                .expect("the test seed derives a spending key")
+                .to_unified_full_viewing_key();
+        let testnet_encoding = ufvk.encode(&TestNetwork).expect("the UFVK encodes");
+        let (_, _, container) = Ufvk::decode(&testnet_encoding).unwrap();
+
+        // IDs in wallet.dat byte order, from hashing the CompactSize-prefixed
+        // encodings with Python's hashlib.blake2b using zcashd's parameters.
+        for (network, network_info, fingerprint, uppercase_hash) in [
+            (
+                NetworkType::Test,
+                b"\x05Zcash\x04test".as_slice(),
+                TESTNET_UFVK_FINGERPRINT_HEX,
+                "906f5977b2624827796631800cfac7500fe23c3ec52e19431bf208c6b6bc7bd5",
+            ),
+            (
+                NetworkType::Regtest,
+                b"\x05Zcash\x07regtest".as_slice(),
+                "ad26eaeccb36fb2211447ce7ed5f8ec5b9d1a3cb8180e902a32ad7e43382fcdf",
+                "51aeb9c32a29290fe1947dc513e924803b7c92dc0ad3aca1a6b7a8e5bff6e1f4",
+            ),
+        ] {
+            let encoding = container.encode(&network);
+            let uppercase_encoding = encoding.to_ascii_uppercase();
+            let fingerprint = hex::decode(fingerprint).unwrap();
+            let uppercase_hash = hex::decode(uppercase_hash).unwrap();
+            let dump_keyed_by = |stored_encoding: &str, id: &[u8]| {
+                let mut value = Vec::new();
+                zcash_encoding::Vector::write_bytes(&mut value, stored_encoding.as_bytes())
+                    .unwrap();
+                let mut records = minimal_pre_v5_wallet_records();
+                records.extend([
+                    (
+                        make_bdb_key("networkinfo", &[]),
+                        Data::from_slice(network_info),
+                    ),
+                    (make_bdb_key("unifiedfvk", id), Data::from_slice(&value)),
+                ]);
+                dump_with_records(records)
+            };
+
+            // Both spellings decode to the same key and have the same ID.
+            for stored_encoding in [&encoding, &uppercase_encoding] {
+                let dump = dump_keyed_by(stored_encoding, &fingerprint);
+                let (wallet, unparsed) = ZcashdParser::parse_dump(&dump, true).expect("parses");
+                let accounts = wallet.unified_accounts();
+                assert_eq!(accounts.full_viewing_keys.len(), 1);
+                let key_id = UfvkFingerprint::from_bytes(&fingerprint).unwrap();
+                let key = &accounts.full_viewing_keys[&key_id];
+                assert_eq!(key.encode(&TestNetwork).unwrap(), testnet_encoding);
+                assert!(accounts.account_metadata.is_empty());
+                assert!(accounts.address_metadata.is_empty());
+                assert!(unparsed.is_empty());
+            }
+
+            let dump = dump_keyed_by(&uppercase_encoding, &uppercase_hash);
+            let parser = ZcashdParser::new(&dump, ParseOptions::new());
+            assert!(matches!(
+                parser.parse(),
+                Err(Error::UfvkFingerprintMismatch)
+            ));
+            assert_eq!(parser.unparsed_keys.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn unifiedfvk_with_valid_fingerprint_on_the_wrong_network_is_rejected() {
+        let testnet_encoding =
+            UnifiedSpendingKey::from_seed(&TestNetwork, &[0u8; 32], ::zip32::AccountId::ZERO)
+                .expect("the test seed derives a spending key")
+                .to_unified_full_viewing_key()
+                .encode(&TestNetwork)
+                .expect("the UFVK encodes");
+        let mut ufvk_value = Vec::new();
+        zcash_encoding::Vector::write_bytes(&mut ufvk_value, testnet_encoding.as_bytes()).unwrap();
+        let fingerprint = hex::decode(TESTNET_UFVK_FINGERPRINT_HEX).unwrap();
+        let mut records = minimal_pre_v5_wallet_records();
+        records.extend([
+            (
+                make_bdb_key("networkinfo", &[]),
+                Data::from_slice(b"\x05Zcash\x04main"),
+            ),
+            (
+                make_bdb_key("unifiedfvk", &fingerprint),
+                Data::from_slice(&ufvk_value),
+            ),
+        ]);
+
+        let dump = dump_with_records(records);
+        assert!(matches!(
+            ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new().fallback_network(Network::Testnet)
+            ),
+            Err(Error::UfvkNetworkMismatch {
+                expected: NetworkType::Main,
+                actual: NetworkType::Test,
+            })
+        ));
     }
 
     /// Verifies `parse_cscripts` plumbs BDB records all the way through to a

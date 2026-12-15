@@ -1963,6 +1963,7 @@ version = "0.1.0-rc.8"
 dependencies = [
  "aes",
  "bech32 0.12.0",
+ "bip0039",
  "bitflags",
  "blake2b_simd",
  "bridgetree",
@@ -1970,6 +1971,7 @@ dependencies = [
  "byteorder",
  "cbc",
  "chrono",
+ "getrandom 0.4.3",
  "hex",
  "incrementalmerkletree",
  "orchard",

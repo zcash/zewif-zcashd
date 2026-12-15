@@ -37,6 +37,8 @@ zcash_protocol = { version = "0.12", features = ["local-consensus"] }
 zcash_transparent = { version = "0.13", features = ["transparent-inputs"] }
 secp256k1 = "0.33"
 secrecy = "0.8"
+# Every wordlist: zcashd records the language of its mnemonic phrase.
+bip0039 = { version = "0.14", features = ["all-languages"] }
 zip32 = "0.3"
 orchard = "0.17"
 sapling = { package = "sapling-crypto", version = "0.10", features = ["temporary-zcashd"] }
@@ -46,4 +48,5 @@ bs58 = { version = "0.5.1", features = ["check"] }
 bech32 = "0.12"
 
 [dev-dependencies]
+getrandom = "0.4"
 hex = "0.4.3"

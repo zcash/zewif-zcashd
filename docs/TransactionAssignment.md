@@ -12,20 +12,44 @@ It has explicit **unified accounts** (each identified by a ZIP-32 account index
 and a unified full viewing key), plus a single reserved **legacy pool** at
 account index `0x7FFFFFFF` that holds everything else — imported and
 `getnewaddress`-derived transparent keys, `z_getnewaddress` Sapling addresses,
-and Sprout keys. The migration mirrors that structure (`build_accounts`):
+and Sprout keys. The migration keeps the unified accounts and the legacy pool,
+and gives each standalone Sapling key an account of its own, because an
+importing wallet scans and spends per viewing key (`build_accounts`):
 
 - **One account per unified account.** Keyed by the account's UFVK
   (`AccountViewingKey::Ufvk`), named `Account #<n>`, and emitted in ascending
   ZIP-32 account-index order. Its key source is the mnemonic seed fingerprint
   and account index, and its purpose is `Spending` (a `zcashd` mnemonic account
   holds spend authority).
-- **One synthesized "Legacy" account.** Keyed as a transparent address set
-  (`AccountViewingKey::TransparentAddressSet`), mirroring `zcashd` account
-  `0x7FFFFFFF`. It collects all legacy transparent, Sapling, and Sprout
-  material. Its key source is a seed-derived source when the wallet has a
-  mnemonic (or a legacy HD seed from which the mnemonic can be re-derived; see
-  [KeyPreservation.md](KeyPreservation.md)), and `Imported` otherwise (a bare
-  set of imported keys with no derivation root).
+- **One account per stored UFVK that no unified account claims.** Keyed by that
+  UFVK, named `Unified key <fingerprint>`, with provenance
+  `zcashd_orphaned_ufvk` and no key source: the wallet holds the viewing key
+  but not the account record that says where it is derived.
+- **One account per legacy Sapling spending key.** Keyed by the key's extended
+  full viewing key (`AccountViewingKey::SaplingExtFvk`), named
+  `zcashd legacy sapling <i>`, with provenance `zcashd_sapling_key`. Its key
+  source is seed-derived when its metadata names an exported seed that
+  reproduces the extended full viewing key at the recorded path, and
+  `Imported` otherwise.
+- **One account per standalone Sapling viewing key.** Keyed the same way, named
+  `zcashd sapling viewing key <i>`, with provenance
+  `zcashd_sapling_viewing_key`. Its key source is `Imported` and its purpose
+  is `ViewOnly`, unless it comes from a skipped `csapzkey` record and an
+  exported seed reproduces the extended full viewing key at the recorded
+  path. In that case it carries the seed derivation and purpose `Spending`.
+- **One synthesized "Legacy" account,** mirroring `zcashd` account
+  `0x7FFFFFFF`. It collects the legacy transparent and Sprout material, and
+  any Sapling material no other account views. When the wallet has a mnemonic
+  (or a legacy HD seed from which the mnemonic can be re-derived; see
+  [KeyPreservation.md](KeyPreservation.md)), it is keyed by the UFVK derived at
+  account `0x7FFFFFFF` (`AccountViewingKey::Ufvk`) with a seed-derived key
+  source. Otherwise it is keyed as a transparent address set
+  (`AccountViewingKey::TransparentAddressSet`) with key source `Imported`.
+
+A Sapling spending key gets no account of its own when an exported UFVK or
+another exported Sapling spending account already scans with it. A standalone
+view-only Sapling key can also be covered by another exported view-only
+account.
 
 Account ordering and every within-account collection are emitted in a
 deterministic order (by index, then address- or key-sorted), so a given
@@ -35,16 +59,26 @@ deterministic order (by index, then address- or key-sorted), so a given
 
 `attach_addresses` assigns every address the wallet can produce to an account:
 
-- **Unified addresses** go to the unified account whose UFVK fingerprint matches
-  the address metadata's key ID, falling back to the legacy account if no such
-  account is present.
+- **Unified addresses** go to the account whose UFVK fingerprint matches the
+  address metadata's key ID: a unified account, or the account of a UFVK that
+  no unified account claims. An address whose UFVK the wallet does not hold
+  fails the migration.
 - **Transparent addresses** — reconstructed from the key database (each
   keypair's P2PKH address), watch-only `importaddress`/`importpubkey` scripts,
-  and `cscript` redeem scripts (P2SH) — all go to the legacy account.
-  HD-derived keys carry their derivation and key scope; independently generated
-  or imported keys are marked `Imported`/`Foreign`.
-- **Legacy Sapling addresses** (both `sapzaddr` records and view-only extended
-  FVKs recovered to their default address) go to the legacy account.
+  and `cscript` redeem scripts (P2SH). A key goes to the account at the seed
+  and BIP 44 account index its metadata records, with its derivation and key
+  scope, when that account's viewing key derives its public key there: a
+  unified account for the transparent receiver of one of its unified
+  addresses, the legacy account for a legacy address. Every other key goes to
+  the legacy account, marked `Imported`/`Foreign`, and so does every
+  watch-only or redeem script, marked `Foreign` with no spend authority.
+- **Sapling addresses** go to the account whose Sapling viewing key views
+  them, falling back to the legacy account when none does. In addition to
+  `sapzaddr` records, migration recovers missing default addresses for
+  spending keys whose metadata does not name the wallet's recorded mnemonic.
+  The same rule applies to skipped `csapzkey` records. For a standalone
+  `sapextfvk`, migration recovers the default when no recorded address uses
+  its incoming viewing key.
 - **Sprout addresses** go to the legacy account.
 
 ## Transaction assignment
@@ -57,10 +91,11 @@ attributed to that account. There are two contributing paths.
 `attach_received_outputs` walks each wallet transaction and attributes its
 shielded notes:
 
-- **Sapling notes** → the legacy account (standalone Sapling addresses belong to
-  `zcashd`'s legacy pool). Each records its note commitment tree position and
-  nullifier.
-- **Orchard actions** → routed to the unified account whose Orchard incoming
+- **Sapling notes** → routed to the account whose Sapling incoming viewing key
+  (external or internal scope) matches the note's, falling back to the legacy
+  account when none matches. Each records its note commitment tree position
+  and nullifier.
+- **Orchard actions** → routed to the UFVK account whose Orchard incoming
   viewing key (external or internal scope) matches the action's receiving key,
   falling back to the legacy account when none matches. Each records its note
   commitment tree position.
@@ -76,8 +111,7 @@ then output index.
 `recipientmapping` records. Only **transparent recipients** are reconstructed:
 their output index and value are read directly from the transaction's
 transparent outputs. These are attributed to the legacy account, because the
-sending account is not recoverable from `recipientmapping` alone and the legacy
-account holds the transparent keys in this migration.
+sending account is not recoverable from `recipientmapping` alone.
 
 Sapling and Orchard sent outputs are **not** reconstructed — recovering their
 value and index would require trial-decrypting the outputs with the wallet's

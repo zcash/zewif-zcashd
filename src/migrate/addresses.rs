@@ -7,7 +7,7 @@ use zcash_protocol::consensus;
 use zip32::DiversifierIndex;
 
 use zewif::{
-    Address, KeyScope, Network, ProtocolAddress, Script, UnifiedAddress,
+    Address, KeyScope, Network, ProtocolAddress, Script, SeedFingerprint, UnifiedAddress,
     transparent::TransparentSpendAuthority,
 };
 
@@ -16,26 +16,31 @@ use crate::{
     ZcashdWallet,
     migrate::{
         WalletAccounts,
-        accounts::{derivation_info_from_keypath, scope_for_change},
+        accounts::{sapling_ivk, scope_for_change, transparent_key_route},
         primitives::address_network_from_zewif,
     },
     zcashd_wallet::{
-        ReceiverType,
+        ReceiverType, encode_seed_fingerprint,
         sprout::SproutPaymentAddress,
-        transparent::{KeyId, KeyPair, WatchScriptKind},
+        transparent::{KeyId, KeyPair, PubKey, WatchScriptKind},
     },
 };
 
 /// Attach every address recoverable from the wallet to the appropriate
-/// account: unified addresses to their unified account, and all transparent,
-/// legacy Sapling, and Sprout addresses to the synthesized legacy account.
+/// account: unified addresses to their unified account, Sapling addresses to
+/// the account whose Sapling viewing key views them (a legacy Sapling key's
+/// account, a view-only Sapling viewing key's account, or the unified account
+/// whose Sapling receiver they are), transparent addresses to the account
+/// that derives their key or else to the synthesized legacy account, and
+/// Sprout addresses to the synthesized legacy account.
 pub(crate) fn attach_addresses(
     wallet: &ZcashdWallet,
     accounts: &mut WalletAccounts,
     params: &impl consensus::Parameters,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
 ) -> Result<(), MigrateError> {
     attach_transparent_addresses(wallet, accounts)?;
-    attach_sapling_addresses(wallet, accounts)?;
+    attach_sapling_addresses(wallet, accounts, mnemonic_fingerprint)?;
     attach_sprout_addresses(wallet, accounts);
     attach_unified_addresses(wallet, accounts, params)?;
     Ok(())
@@ -50,6 +55,8 @@ struct TransparentInfo {
     scope: Option<KeyScope>,
     redeem_script: Option<Script>,
     pubkey: Option<zewif::transparent::TransparentPubKey>,
+    /// The account that derives the address's key, when one does.
+    account: Option<usize>,
 }
 
 fn attach_transparent_addresses(
@@ -60,20 +67,35 @@ fn attach_transparent_addresses(
     let mut entries: HashMap<String, TransparentInfo> = HashMap::new();
 
     // The key database: every keypair (including reserved keypool keys, whose
-    // public keys live here) yields a P2PKH address. HD-derived keys carry
-    // their derivation; independently generated / imported keys are marked
-    // `Imported` with the private key held in the secret store.
+    // public keys live here) yields a P2PKH address. A key that an account
+    // derives is attached to that account with its derivation; any other
+    // key is attached to the legacy account and marked `Imported`, with the
+    // private key held in the secret store. The public
+    // key is recorded alongside either way: it is the transparent key's
+    // viewing half, and a viewing-only import (which strips the secret
+    // store) needs it to register the address for watching.
     for keypair in wallet.keys().keypairs() {
-        // Validate that the stored bytes are a well-formed secp256k1 point;
-        // the address is derived from the serialization as stored, matching
-        // the key id zcashd computes for it.
-        PublicKey::from_slice(keypair.pubkey().as_slice())
-            .map_err(MigrateError::InvalidPublicKey)?;
-        let addr_str = KeyId::from_pubkey(keypair.pubkey()).to_string(network);
-        let (authority, scope) = transparent_spend_info(keypair);
-        let entry = entries.entry(addr_str).or_default();
-        entry.spend_authority.get_or_insert(authority);
-        entry.scope.get_or_insert(scope);
+        let (authority, scope, account) = transparent_spend_info(keypair, accounts);
+        record_transparent_key(
+            &mut entries,
+            network,
+            keypair.pubkey(),
+            authority,
+            scope,
+            account,
+        )?;
+    }
+    // Legacy `wkey` records hold spendable keypairs too. They carry no HD
+    // metadata, so each is an imported key.
+    for wallet_key in wallet.wallet_keys().into_iter().flat_map(|k| k.keypairs()) {
+        record_transparent_key(
+            &mut entries,
+            network,
+            wallet_key.pubkey(),
+            TransparentSpendAuthority::Imported,
+            KeyScope::Foreign,
+            accounts.legacy_index,
+        )?;
     }
 
     // Watch-only imports (`importaddress` / `importpubkey`). P2PK entries carry
@@ -139,17 +161,15 @@ fn attach_transparent_addresses(
     let mut sorted: Vec<(String, TransparentInfo)> = entries.into_iter().collect();
     sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    let legacy = &mut accounts.accounts[accounts.legacy_index];
     for (addr_str, info) in sorted {
         let mut t_addr = zewif::transparent::Address::new(addr_str);
         if let Some(authority) = info.spend_authority {
             t_addr.set_spend_authority(authority);
         }
-        // A watch-only public key is only carried when there is no spend
-        // authority (otherwise it is derivable from the private key).
-        if t_addr.spend_authority().is_none()
-            && let Some(pubkey) = info.pubkey
-        {
+        // The public key is carried whenever it is known — including for
+        // spendable keys, whose private halves travel only in the secret
+        // store and are absent from a viewing-only export.
+        if let Some(pubkey) = info.pubkey {
             t_addr.set_pubkey(pubkey);
         }
         if let Some(redeem_script) = info.redeem_script {
@@ -157,72 +177,182 @@ fn attach_transparent_addresses(
         }
         let mut address = Address::new(ProtocolAddress::Transparent(t_addr));
         address.set_scope(info.scope.unwrap_or(KeyScope::External));
-        legacy.add_address(address);
+        let account = info.account.unwrap_or(accounts.legacy_index);
+        accounts.accounts[account].add_address(address);
     }
 
     Ok(())
 }
 
-/// The spend authority and key scope for a transparent keypair: HD-derived
-/// keys carry their derivation (change component determines the scope);
-/// independently generated keys are `Imported` and treated as foreign.
-fn transparent_spend_info(keypair: &KeyPair) -> (TransparentSpendAuthority, KeyScope) {
-    if let Some(hd_path) = keypair.metadata().hd_keypath()
-        && let Some(info) = derivation_info_from_keypath(hd_path)
-    {
-        let scope = scope_for_change(u32::from(info.change()));
-        return (TransparentSpendAuthority::Derived(info), scope);
+/// Records a spendable transparent key under the P2PKH address of its public
+/// key, with that public key, on the account at `account`. An earlier record
+/// for the address keeps its spend authority, scope and account.
+fn record_transparent_key(
+    entries: &mut HashMap<String, TransparentInfo>,
+    network: &Network,
+    pubkey: &PubKey,
+    authority: TransparentSpendAuthority,
+    scope: KeyScope,
+    account: usize,
+) -> Result<(), MigrateError> {
+    // Validate that the stored bytes are a well-formed secp256k1 point;
+    // the address is derived from the serialization as stored, matching
+    // the key id zcashd computes for it.
+    PublicKey::from_slice(pubkey.as_slice()).map_err(MigrateError::InvalidPublicKey)?;
+    let entry = entries
+        .entry(KeyId::from_pubkey(pubkey).to_string(network))
+        .or_default();
+    entry.spend_authority.get_or_insert(authority);
+    entry.scope.get_or_insert(scope);
+    entry.account.get_or_insert(account);
+    match zewif::transparent::TransparentPubKey::from_bytes(pubkey.as_slice().to_vec()) {
+        Ok(pubkey) => {
+            entry.pubkey.get_or_insert(pubkey);
+        }
+        Err(e) => eprintln!("warning: transparent public key dropped: {e}"),
     }
-    (TransparentSpendAuthority::Imported, KeyScope::Foreign)
+    Ok(())
 }
 
-fn attach_sapling_addresses(wallet: &ZcashdWallet, accounts: &mut WalletAccounts) -> Result<(), MigrateError> {
+/// The spend authority, key scope and account for a transparent keypair. A
+/// key that an exported account derives carries its derivation under that
+/// account (the change component determines the scope); the derivation is
+/// checked against the account's viewing key. Any other key is `Imported`,
+/// foreign, and held by the legacy account.
+fn transparent_spend_info(
+    keypair: &KeyPair,
+    accounts: &WalletAccounts,
+) -> (TransparentSpendAuthority, KeyScope, usize) {
+    let metadata = keypair.metadata();
+    match transparent_key_route(
+        keypair.pubkey().as_slice(),
+        metadata.seed_fp(),
+        metadata.hd_keypath().map(|path| path.as_str()),
+        &accounts.transparent_routes,
+    ) {
+        Some((account, info)) => (
+            TransparentSpendAuthority::Derived(info),
+            scope_for_change(u32::from(info.change())),
+            account,
+        ),
+        None => (
+            TransparentSpendAuthority::Imported,
+            KeyScope::Foreign,
+            accounts.legacy_index,
+        ),
+    }
+}
+
+/// Whether zcashd left the default address of a Sapling spending key out of
+/// the wallet database when it created or imported the key.
+///
+/// This follows the load-time code in zcashd that writes the missing
+/// records, which passes over a key whose metadata names the mnemonic seed.
+/// `mnemonic_fingerprint` identifies the mnemonic seed recorded in the wallet.
+fn default_address_was_unpersisted(
+    key_seed_fingerprint: Option<&[u8; 32]>,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
+) -> bool {
+    mnemonic_fingerprint.is_none_or(|fingerprint| {
+        key_seed_fingerprint.map(encode_seed_fingerprint).as_ref() != Some(fingerprint)
+    })
+}
+
+fn attach_sapling_addresses(
+    wallet: &ZcashdWallet,
+    accounts: &mut WalletAccounts,
+    mnemonic_fingerprint: Option<&SeedFingerprint>,
+) -> Result<(), MigrateError> {
     let network = wallet.network();
-    let legacy_index = accounts.legacy_index;
+    // Route each address to the account whose Sapling viewing key views it,
+    // with that key's scope. An address that no account views falls back to
+    // the legacy account as foreign material.
+    let route = |ivk: &zewif::sapling::SaplingIncomingViewingKey| -> (usize, KeyScope) {
+        accounts
+            .sapling_routes
+            .get(ivk)
+            .copied()
+            .unwrap_or((accounts.legacy_index, KeyScope::Foreign))
+    };
     let mut emitted: HashSet<zewif::sapling::SaplingIncomingViewingKey> = HashSet::new();
 
-    // Collect (address string, protocol address, scope) and emit sorted by
-    // address, so the migrated wallet is reproducible across runs (the source
-    // maps have no stable iteration order).
-    let mut collected: Vec<(String, zewif::sapling::Address, KeyScope)> = Vec::new();
+    // Collect (address string, protocol address, scope, account) and emit
+    // sorted by address, so the migrated wallet is reproducible across runs
+    // (the source maps have no stable iteration order).
+    let mut collected: Vec<(String, zewif::sapling::Address, KeyScope, usize)> = Vec::new();
 
-    // Spend-capable and view-only-with-default-address Sapling addresses have a
-    // `sapzaddr` record.
+    // The addresses zcashd recorded, each in a `sapzaddr` record.
+    let mut recorded: HashSet<String> = HashSet::new();
     for (sapling_address, ivk) in wallet.sapling_z_addresses() {
         let addr_str = sapling_address.to_string(network);
+        recorded.insert(addr_str.clone());
         // Note: the parsed z-address exposes its raw diversifier, which is
         // part of the address encoding itself, not the ZIP 32 diversifier
         // index; legacy zcashd records no index, so none is set here.
         let sapling_addr = zewif::sapling::Address::new(addr_str.clone());
-        collected.push((addr_str, sapling_addr, KeyScope::External));
+        let (target, scope) = route(ivk);
+        collected.push((addr_str, sapling_addr, scope, target));
         emitted.insert(*ivk);
     }
 
-    // View-only extended FVKs imported with `addDefaultAddress=false` have no
-    // companion `sapzaddr`; recover the canonical default address.
-    for (ivk, extfvk) in wallet.sapling_extended_full_viewing_keys() {
-        if !emitted.insert(*ivk) {
+    let spending_keys = wallet.sapling_keys().keypairs().map(|key| {
+        let dfvk = key.extsk().to_diversifiable_full_viewing_key();
+        (
+            sapling_ivk(&dfvk, zip32::Scope::External),
+            dfvk,
+            Some(key.metadata()),
+        )
+    });
+    let viewing_keys = wallet
+        .sapling_extended_full_viewing_keys()
+        .iter()
+        .filter(|(ivk, _)| wallet.sapling_keys().get(ivk).is_none())
+        .map(|(ivk, extfvk)| {
+            (
+                *ivk,
+                extfvk.to_diversifiable_full_viewing_key(),
+                wallet.skipped_sapling_key_metadata().get(ivk),
+            )
+        });
+
+    // zcashd backfills missing default addresses for legacy spending keys.
+    // A skipped csapzkey still has its viewing key and metadata, so apply the
+    // same rule. For a standalone sapextfvk, recover the default only if no
+    // recorded address uses its IVK.
+    for (ivk, dfvk, metadata) in spending_keys.chain(viewing_keys) {
+        let recover = match metadata {
+            Some(metadata) => {
+                default_address_was_unpersisted(metadata.seed_fp(), mnemonic_fingerprint)
+            }
+            None => !emitted.contains(&ivk),
+        };
+        if !recover {
             continue;
         }
-        let (_j, payment_address) = extfvk.to_diversifiable_full_viewing_key().default_address();
+        let (_, payment_address) = dfvk.default_address();
         let addr_str = ZcashAddress::from_sapling(
             address_network_from_zewif(network),
             payment_address.to_bytes(),
         )
         .to_string();
-        // Imported view-only key material not derived from account keys.
+        if !recorded.insert(addr_str.clone()) {
+            continue;
+        }
+        let (target, scope) = route(&ivk);
         collected.push((
             addr_str.clone(),
             zewif::sapling::Address::new(addr_str),
-            KeyScope::Foreign,
+            scope,
+            target,
         ));
+        emitted.insert(ivk);
     }
 
-    collected.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-    for (_, sapling_addr, scope) in collected {
+    collected.sort_by(|(a, _, _, _), (b, _, _, _)| a.cmp(b));
+    for (_, sapling_addr, scope, target) in collected {
         let mut address = Address::new(ProtocolAddress::Sapling(Box::new(sapling_addr)));
         address.set_scope(scope);
-        accounts.accounts[legacy_index].add_address(address);
+        accounts.accounts[target].add_address(address);
     }
 
     Ok(())
@@ -303,4 +433,94 @@ pub(crate) fn sprout_address_string(addr: &SproutPaymentAddress, network: &Netwo
     bytes[..32].copy_from_slice(AsRef::<[u8; 32]>::as_ref(&addr.a_pk()));
     bytes[32..].copy_from_slice(AsRef::<[u8; 32]>::as_ref(&addr.pk_enc()));
     ZcashAddress::from_sprout(address_network_from_zewif(network), bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use secp256k1::SecretKey;
+
+    use super::*;
+    use crate::parser::Parse;
+
+    /// Two distinct account indices.
+    const FIRST_ACCOUNT: usize = 1;
+    const SECOND_ACCOUNT: usize = 2;
+
+    /// zcashd persisted the default address only of a key derived from the
+    /// mnemonic seed; one from the legacy seed, an imported one, and any key
+    /// of a wallet with no mnemonic lack it.
+    #[test]
+    fn only_a_mnemonic_derived_key_has_its_default_address_persisted() {
+        let mnemonic = [0x11u8; 32];
+        let legacy = [0x22u8; 32];
+        let fingerprint = encode_seed_fingerprint(&mnemonic);
+
+        assert_eq!(
+            [
+                default_address_was_unpersisted(Some(&mnemonic), Some(&fingerprint)),
+                default_address_was_unpersisted(Some(&legacy), Some(&fingerprint)),
+                default_address_was_unpersisted(None, Some(&fingerprint)),
+                default_address_was_unpersisted(Some(&legacy), None),
+                default_address_was_unpersisted(None, None),
+            ],
+            [false, true, true, true, true]
+        );
+    }
+
+    /// The compressed public key of `secret`, as zcashd serializes it.
+    fn pubkey(secret: u8) -> PubKey {
+        let key = PublicKey::from_secret_key(
+            &SecretKey::from_secret_bytes([secret; 32]).expect("a valid secret key"),
+        );
+        let mut serialized = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        serialized.extend_from_slice(&key.serialize());
+        PubKey::parse_buf(&serialized, false).expect("a compact-size-prefixed public key")
+    }
+
+    /// A key is recorded under its P2PKH address with its public key and
+    /// account, and a second record for the same address does not replace
+    /// the first.
+    #[test]
+    fn a_transparent_key_is_recorded_once_with_its_pubkey() {
+        let network = Network::Mainnet;
+        let key = pubkey(1);
+        let mut entries = HashMap::new();
+        for (scope, account) in [
+            (KeyScope::External, FIRST_ACCOUNT),
+            (KeyScope::Foreign, SECOND_ACCOUNT),
+        ] {
+            record_transparent_key(
+                &mut entries,
+                &network,
+                &key,
+                TransparentSpendAuthority::Imported,
+                scope,
+                account,
+            )
+            .expect("a valid public key");
+        }
+
+        let recorded: Vec<_> = entries
+            .iter()
+            .map(|(address, info)| {
+                (
+                    address.clone(),
+                    info.spend_authority.clone(),
+                    info.scope,
+                    info.pubkey.as_ref().map(|p| p.as_slice().to_vec()),
+                    info.account,
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [(
+                KeyId::from_pubkey(&key).to_string(&network),
+                Some(TransparentSpendAuthority::Imported),
+                Some(KeyScope::External),
+                Some(key.as_slice().to_vec()),
+                Some(FIRST_ACCOUNT),
+            )]
+        );
+    }
 }

@@ -2,7 +2,7 @@ use zewif::SeedFingerprint;
 
 use crate::{parse, parser::prelude::*};
 
-/// This s a zcashd-specific internal unique identifier.
+/// A zcashd-specific identifier for a unified full viewing key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UfvkFingerprint([u8; 32]);
 
@@ -17,6 +17,21 @@ impl UfvkFingerprint {
             actual: xs.len(),
         })?;
         Ok(Self(id_bytes))
+    }
+
+    /// zcashd's `UnifiedFullViewingKey::GetKeyID` hashes the CompactSize length
+    /// followed by the canonical, network-specific UFVK encoding.
+    pub(crate) fn from_encoding(encoding: &str) -> Self {
+        let mut serialized = Vec::new();
+        zcash_encoding::Vector::write_bytes(&mut serialized, encoding.as_bytes())
+            .expect("a ZIP 316 encoding fits within the CompactSize limit");
+        let hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(b"Zcash_UFVK_Id_FP")
+            .hash(&serialized);
+        let mut id = [0; 32];
+        id.copy_from_slice(hash.as_bytes());
+        Self(id)
     }
 
     /// Returns the fingerprint as hex in zcashd's display order (byte-reversed,

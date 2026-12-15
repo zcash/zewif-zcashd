@@ -1,3 +1,4 @@
+use zcash_protocol::consensus::NetworkType;
 use zewif::{TxId, sapling::SaplingIncomingViewingKey};
 
 use crate::{
@@ -5,7 +6,8 @@ use crate::{
     migrate::MigrateError,
     parser::ParseError,
     zcashd_wallet::{
-        ClientVersion, DecryptionError, sapling::SaplingZPaymentAddress, transparent::ScriptId,
+        ClientVersion, DecryptionError, MnemonicSeedError, sapling::SaplingZPaymentAddress,
+        transparent::ScriptId,
     },
 };
 
@@ -48,9 +50,13 @@ pub enum Error {
     #[error("unexpected sapextfvk marker byte: {0:#04x} (expected 0x31)")]
     UnexpectedSapExtFvkMarker(u8),
 
-    /// Two `sapextfvk` records decode to the same incoming viewing key.
-    #[error("duplicate sapextfvk record for ivk {ivk:?}")]
+    /// Two distinct Sapling extended full viewing keys have the same incoming viewing key.
+    #[error("conflicting Sapling extended full viewing keys for IVK {ivk:?}")]
     DuplicateSaplingExtFvk { ivk: SaplingIncomingViewingKey },
+
+    /// The plaintext viewing key in a `csapzkey` record does not derive the record's IVK.
+    #[error("csapzkey record is corrupt: its full viewing key does not derive its stored IVK")]
+    SaplingViewingKeyMismatch,
 
     /// A `unifiedaddrmeta` record's value was not the expected zero.
     #[error("unexpected value for UnifiedAddressMetadata: {0:#010x}")]
@@ -60,9 +66,25 @@ pub enum Error {
     #[error("unexpected value for UnifiedAccountMetadata: {0:#010x}")]
     UnexpectedUnifiedAccountMetadataValue(u32),
 
+    /// A `unifiedfvk` record is stored under a key that does not match its UFVK.
+    #[error("unifiedfvk record is corrupt: its key does not match its UFVK fingerprint")]
+    UfvkFingerprintMismatch,
+
+    /// A `unifiedfvk` record encodes a key for a different network than the wallet's.
+    #[error("unifiedfvk record encodes a key for {actual:?}, but the wallet is on {expected:?}")]
+    UfvkNetworkMismatch {
+        expected: NetworkType,
+        actual: NetworkType,
+    },
+
     /// The `hdseed` record's payload was not exactly 32 bytes.
     #[error("legacy HD seed must be exactly 32 bytes")]
     InvalidLegacySeedLength,
+
+    /// A legacy HD seed record is stored under a key that is not the ZIP 32
+    /// fingerprint of its seed. zcashd rejects such a record as corrupt.
+    #[error("{keyname} record is corrupt: it is not keyed by its seed's fingerprint")]
+    LegacySeedFingerprintMismatch { keyname: &'static str },
 
     /// A record kind that every wallet written by this client version carries
     /// is absent from the dump. The wallet's own `version` record proves the
@@ -105,6 +127,20 @@ pub enum Error {
     /// its record is stored under, indicating a corrupt record.
     #[error("decrypted {keyname} record is corrupt: it does not derive its stored key")]
     CorruptedEncryptedKey { keyname: &'static str },
+
+    /// A mnemonic phrase record does not contain a valid BIP-39 mnemonic.
+    #[error("invalid {keyname} record: {source}")]
+    InvalidMnemonic {
+        keyname: &'static str,
+        #[source]
+        source: MnemonicSeedError,
+    },
+
+    /// A mnemonic phrase record is stored under a key that is not the ZIP 32
+    /// fingerprint of the seed its phrase derives. zcashd rejects such a
+    /// record as corrupt.
+    #[error("{keyname} record is corrupt: it is not keyed by its seed's fingerprint")]
+    MnemonicFingerprintMismatch { keyname: &'static str },
 
     /// A wallet contains both the plaintext and the encrypted variant of the
     /// same key type (e.g. both `key` and `ckey`). zcashd erases the plaintext

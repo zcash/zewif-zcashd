@@ -9,6 +9,7 @@ mod_use!(key_metadata);
 mod_use!(incremental_merkle_tree);
 mod_use!(incremental_witness);
 mod_use!(mnemonic_hd_chain);
+mod_use!(mnemonic_seed);
 mod_use!(network_info);
 mod_use!(parseable_types);
 mod_use!(receiver_type);
@@ -38,7 +39,9 @@ pub mod sprout;
 pub mod transparent;
 
 use std::collections::HashMap;
-use zewif::{Bip39Mnemonic, Network, Script, TxId, sapling::SaplingIncomingViewingKey};
+use zewif::{
+    Bip39Mnemonic, Network, Script, SeedFingerprint, TxId, sapling::SaplingIncomingViewingKey,
+};
 
 use orchard::OrchardNoteCommitmentTree;
 use sapling::{SaplingKeys, SaplingZPaymentAddress};
@@ -59,7 +62,7 @@ pub struct ZcashdWallet {
     min_version: ClientVersion,
     legacy_hd_seed: Option<LegacySeed>,
     mnemonic_hd_chain: Option<MnemonicHDChain>,
-    bip39_mnemonic: Option<Bip39Mnemonic>,
+    mnemonic: Option<WalletMnemonic>,
     network_info: NetworkInfo,
     orchard_note_commitment_tree: OrchardNoteCommitmentTree,
     orderposnext: Option<i64>,
@@ -68,6 +71,7 @@ pub struct ZcashdWallet {
     sapling_keys: SaplingKeys,
     sapling_z_addresses: HashMap<SaplingZPaymentAddress, SaplingIncomingViewingKey>,
     send_recipients: HashMap<TxId, Vec<RecipientMapping>>,
+    skipped_sapling_key_metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
     sprout_keys: Option<SproutKeys>,
     wallet_keys: Option<WalletKeys>,
     transactions: HashMap<TxId, WalletTx>,
@@ -122,7 +126,7 @@ impl ZcashdWallet {
             min_version,
             legacy_hd_seed,
             mnemonic_hd_chain,
-            bip39_mnemonic,
+            mnemonic: bip39_mnemonic.map(WalletMnemonic::Phrase),
             network_info,
             orchard_note_commitment_tree,
             orderposnext,
@@ -130,6 +134,7 @@ impl ZcashdWallet {
             sapling_keys,
             sapling_z_addresses,
             send_recipients,
+            skipped_sapling_key_metadata: HashMap::new(),
             sprout_keys,
             wallet_keys,
             transactions,
@@ -138,6 +143,28 @@ impl ZcashdWallet {
             witnesscachesize,
         }
     }
+
+    pub(crate) fn with_skipped_sapling_key_metadata(
+        mut self,
+        metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
+    ) -> Self {
+        self.skipped_sapling_key_metadata = metadata;
+        self
+    }
+
+    /// The plaintext metadata of each Sapling key whose encrypted spending
+    /// key was skipped, keyed by incoming viewing key.
+    pub(crate) fn skipped_sapling_key_metadata(
+        &self,
+    ) -> &HashMap<SaplingIncomingViewingKey, KeyMetadata> {
+        &self.skipped_sapling_key_metadata
+    }
+
+    pub(crate) fn with_parsed_mnemonic(mut self, mnemonic: Option<WalletMnemonic>) -> Self {
+        self.mnemonic = mnemonic;
+        self
+    }
+
     pub fn address_names(&self) -> &HashMap<Address, String> {
         &self.address_names
     }
@@ -194,7 +221,35 @@ impl ZcashdWallet {
     /// The wallet's BIP-39 mnemonic, present only for wallets created or
     /// upgraded by zcashd v4.7.0 or later.
     pub fn bip39_mnemonic(&self) -> Option<&Bip39Mnemonic> {
-        self.bip39_mnemonic.as_ref()
+        match self.mnemonic.as_ref()? {
+            WalletMnemonic::Phrase(phrase) => Some(phrase),
+            WalletMnemonic::Seed(seed) => Some(seed.mnemonic()),
+            WalletMnemonic::Skipped(_) => None,
+        }
+    }
+
+    /// The fingerprint in the record key of a skipped encrypted mnemonic.
+    pub(crate) fn skipped_mnemonic_fingerprint(&self) -> Option<&SeedFingerprint> {
+        match self.mnemonic.as_ref()? {
+            WalletMnemonic::Skipped(fingerprint) => Some(fingerprint),
+            _ => None,
+        }
+    }
+
+    /// The wallet's BIP-39 mnemonic, together with the seed and seed
+    /// fingerprint derived from its phrase.
+    ///
+    /// Returns `Ok(None)` when the wallet has no available mnemonic. zcashd records
+    /// a mnemonic only in wallets that zcashd v4.7.0 or later created or
+    /// upgraded. Returns an error when the phrase does not parse in its recorded
+    /// language (see [`MnemonicSeed::from_mnemonic`]), or when the wallet's
+    /// mnemonic HD chain record stores a seed fingerprint that differs from
+    /// the derived one ([`MnemonicSeedError::FingerprintMismatch`]).
+    pub fn mnemonic_seed(&self) -> Result<Option<MnemonicSeed>, MnemonicSeedError> {
+        mnemonic_seed::recorded_mnemonic_seed(
+            self.mnemonic.as_ref(),
+            self.mnemonic_hd_chain().map(MnemonicHDChain::seed_fp),
+        )
     }
 
     pub fn network_info(&self) -> &NetworkInfo {
@@ -209,11 +264,9 @@ impl ZcashdWallet {
         self.orderposnext
     }
 
-    /// Sapling Extended Full Viewing Keys imported via the
-    /// `z_importviewingkey` RPC and stored under the `sapextfvk` BDB key,
-    /// keyed by the Incoming Viewing Key derived from each EFVK. Entries here
-    /// represent view-only Sapling keys: the wallet can detect transactions
-    /// against the corresponding addresses but cannot spend from them.
+    /// Sapling extended full viewing keys from `sapextfvk` records and from
+    /// the plaintext portion of skipped `csapzkey` records, keyed by their
+    /// incoming viewing keys.
     pub fn sapling_extended_full_viewing_keys(
         &self,
     ) -> &HashMap<SaplingIncomingViewingKey, ::sapling::zip32::ExtendedFullViewingKey> {
