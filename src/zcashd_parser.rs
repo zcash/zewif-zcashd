@@ -590,10 +590,8 @@ impl<'a> ZcashdParser<'a> {
             if self.dump.has_keys_for_keyname("csapzkey") {
                 return match master_key {
                     Some(master_key) => self.parse_encrypted_sapling_keys(master_key),
-                    None => {
-                        self.skip_or_reject_encrypted(&["sapzkeymeta"])?;
-                        Ok(SaplingKeys::new(keys_map))
-                    }
+                    None if self.skip_encrypted() => Ok(SaplingKeys::new(keys_map)),
+                    None => Err(Error::EncryptedWalletRequiresPassphrase),
                 };
             }
             return Ok(SaplingKeys::new(keys_map));
@@ -682,9 +680,10 @@ impl<'a> ZcashdParser<'a> {
         for key in self.dump.records_for_keyname_or_empty("csapzkey")?.keys() {
             let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "csapzkey ivk")?;
             let metakey = DBKey::new("sapzkeymeta", &key.data);
-            if let Ok(value) = self.dump.value_for_key(&metakey) {
-                metadata.insert(ivk, parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?);
-            }
+            let value = self.dump.value_for_key(&metakey)?;
+            let key_metadata = parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?;
+            metadata.insert(ivk, key_metadata);
+            self.mark_key_parsed(&metakey);
         }
         Ok(metadata)
     }
@@ -1481,6 +1480,58 @@ mod tests {
             parser.parse_sapling_extended_full_viewing_keys(),
             Err(Error::SaplingViewingKeyMismatch)
         ));
+    }
+
+    #[test]
+    fn skipped_csapzkey_requires_and_marks_only_matching_metadata() {
+        let extsk = ExtendedSpendingKey::master(&[0xA5; 32]).unwrap();
+        #[allow(deprecated)]
+        let extfvk = extsk.to_extended_full_viewing_key();
+        let ivk = sapling_extfvk_ivk(&extfvk);
+        let mut value = extfvk_bytes(&extfvk);
+        value.push(0); // Empty ciphertext; the missing metadata fails first.
+        let records = vec![
+            (
+                make_bdb_key("csapzkey", ivk.as_bytes()),
+                Data::from_slice(&value),
+            ),
+            (
+                make_bdb_key("sapzkeymeta", &[0; 32]),
+                Data::from_slice(&[0; 12]),
+            ),
+        ];
+        let options = || ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip);
+        let metakey = DBKey::new("sapzkeymeta", Data::from_slice(ivk.as_bytes()));
+        let missing_metadata = crate::DumpError::RecordNotFound {
+            key: metakey.to_string(),
+        };
+        let expect_missing_metadata = |error| match error {
+            Error::Dump(error) => assert_eq!(error, missing_metadata),
+            other => panic!("expected missing metadata, got {other:?}"),
+        };
+
+        let dump = dump_with_records(records.clone());
+        let parser = ZcashdParser::new(&dump, options());
+        expect_missing_metadata(parser.parse_skipped_sapling_key_metadata().unwrap_err());
+        let parser = ZcashdParser::new(&dump, ParseOptions::new());
+        expect_missing_metadata(parser.parse_encrypted_sapling_keys(&[0; 32]).unwrap_err());
+
+        let mut records = records;
+        records.push((
+            make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+            Data::from_slice(&[0; 12]),
+        ));
+        let dump = dump_with_records(records);
+        let parser = ZcashdParser::new(&dump, options());
+        parser.parse_sapling_keys(None).unwrap();
+        parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        let metadata = parser.parse_skipped_sapling_key_metadata().unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert!(metadata.contains_key(&ivk));
+        assert_eq!(
+            *parser.unparsed_keys.borrow(),
+            HashSet::from([DBKey::new("sapzkeymeta", Data::from_slice(&[0; 32]))])
+        );
     }
 
     /// Serializes a BDB key as a length-prefixed keyname followed by raw key

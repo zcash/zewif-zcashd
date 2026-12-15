@@ -112,6 +112,9 @@ and this library adheres to Rust's notion of
   an encrypted wallet and name the same seed.
 
 ### Fixed
+- `EncryptedKeyPolicy::Skip` requires the matching `sapzkeymeta` record for each
+  `csapzkey`, just as decryption does. Unmatched metadata is reported as
+  unparsed.
 - A wallet that holds a legacy `wkey` record now parses. The record was read
   as a bare private key with a checksum, but zcashd stores a `CWalletKey`
   there: a version, the private key without a checksum, two timestamps and a
