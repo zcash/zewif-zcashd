@@ -126,6 +126,13 @@ pub struct ZcashdParser<'a> {
     fallback_network: Option<Network>,
 }
 
+#[derive(Debug, Default)]
+struct SaplingViewingKeys {
+    keys: HashMap<SaplingIncomingViewingKey, ExtendedFullViewingKey>,
+    /// Required `sapzkeymeta` records for the skipped `csapzkey` records.
+    skipped_key_metadata: HashMap<SaplingIncomingViewingKey, KeyMetadata>,
+}
+
 impl<'a> ZcashdParser<'a> {
     /// Parse a wallet dump, requiring it to be unencrypted
     /// ([`EncryptedKeyPolicy::Reject`]): an encrypted wallet fails with
@@ -308,8 +315,10 @@ impl<'a> ZcashdParser<'a> {
         let sapling_keys = self.parse_sapling_keys(master_key)?;
 
         // sapextfvk and the plaintext viewing keys of skipped csapzkey records
-        let sapling_extended_full_viewing_keys = self.parse_sapling_extended_full_viewing_keys()?;
-        let skipped_sapling_key_metadata = self.parse_skipped_sapling_key_metadata()?;
+        let SaplingViewingKeys {
+            keys: sapling_extended_full_viewing_keys,
+            skipped_key_metadata,
+        } = self.parse_sapling_extended_full_viewing_keys()?;
 
         // tx
         let transactions = self.parse_transactions(self.strict)?;
@@ -395,7 +404,7 @@ impl<'a> ZcashdParser<'a> {
             witnesscachesize,
         )
         .with_parsed_mnemonic(mnemonic_phrase)
-        .with_skipped_sapling_key_metadata(skipped_sapling_key_metadata);
+        .with_skipped_sapling_key_metadata(skipped_key_metadata);
 
         Ok((wallet, self.unparsed_keys.borrow().clone()))
     }
@@ -631,10 +640,8 @@ impl<'a> ZcashdParser<'a> {
         Ok(SaplingKeys::new(keys_map))
     }
 
-    fn parse_sapling_extended_full_viewing_keys(
-        &self,
-    ) -> Result<HashMap<SaplingIncomingViewingKey, ExtendedFullViewingKey>, Error> {
-        let mut viewing_keys = HashMap::new();
+    fn parse_sapling_extended_full_viewing_keys(&self) -> Result<SaplingViewingKeys, Error> {
+        let mut result = SaplingViewingKeys::default();
         for (key, value) in self.dump.records_for_keyname_or_empty("sapextfvk")? {
             let extfvk = parse!(
                 buf = &key.data,
@@ -650,7 +657,7 @@ impl<'a> ZcashdParser<'a> {
                 return Err(Error::UnexpectedSapExtFvkMarker(marker));
             }
             let ivk = sapling_extfvk_ivk(&extfvk);
-            if viewing_keys.insert(ivk, extfvk).is_some() {
+            if result.keys.insert(ivk, extfvk).is_some() {
                 return Err(Error::DuplicateSaplingExtFvk { ivk });
             }
 
@@ -660,35 +667,21 @@ impl<'a> ZcashdParser<'a> {
             for (key, value) in self.dump.records_for_keyname_or_empty("csapzkey")? {
                 let (ivk, extfvk) =
                     parse_csapzkey_viewing_key(&key, &mut Parser::new(value.as_data()))?;
-                if viewing_keys.get(&ivk).is_some_and(|prior| prior != &extfvk) {
+                if result.keys.get(&ivk).is_some_and(|prior| prior != &extfvk) {
                     return Err(Error::DuplicateSaplingExtFvk { ivk });
                 }
-                viewing_keys.insert(ivk, extfvk);
+
+                let metakey = DBKey::new("sapzkeymeta", &key.data);
+                let value = self.dump.value_for_key(&metakey)?;
+                let metadata = parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?;
+
+                result.keys.insert(ivk, extfvk);
+                result.skipped_key_metadata.insert(ivk, metadata);
                 self.mark_key_parsed(&key);
+                self.mark_key_parsed(&metakey);
             }
         }
-        Ok(viewing_keys)
-    }
-
-    /// The `sapzkeymeta` record of each skipped `csapzkey` record, keyed by
-    /// incoming viewing key. The metadata is not encrypted, and says where a
-    /// key whose viewing key is retained is derived.
-    fn parse_skipped_sapling_key_metadata(
-        &self,
-    ) -> Result<HashMap<SaplingIncomingViewingKey, KeyMetadata>, Error> {
-        let mut metadata = HashMap::new();
-        if !self.skip_encrypted() {
-            return Ok(metadata);
-        }
-        for key in self.dump.records_for_keyname_or_empty("csapzkey")?.keys() {
-            let ivk = parse!(buf = &key.data, SaplingIncomingViewingKey, "csapzkey ivk")?;
-            let metakey = DBKey::new("sapzkeymeta", &key.data);
-            let value = self.dump.value_for_key(&metakey)?;
-            let key_metadata = parse!(buf = value, KeyMetadata, "sapzkeymeta metadata")?;
-            metadata.insert(ivk, key_metadata);
-            self.mark_key_parsed(&metakey);
-        }
-        Ok(metadata)
+        Ok(result)
     }
 
     fn parse_sprout_keys(&self, _master_key: Option<&[u8; 32]>) -> Result<Option<SproutKeys>, Error> {
@@ -1463,14 +1456,19 @@ mod tests {
         let dump = dump_with_records(vec![
             (make_bdb_key("sapextfvk", &bytes), Data::from_slice(b"1")),
             (make_bdb_key("csapzkey", ivk.as_bytes()), Data::from_slice(&bytes)),
+            (
+                make_bdb_key("sapzkeymeta", ivk.as_bytes()),
+                Data::from_slice(&[0; 12]),
+            ),
         ]);
         let parser = ZcashdParser::new(
             &dump,
             ParseOptions::new().encrypted_key_policy(EncryptedKeyPolicy::Skip),
         );
 
-        let keys = parser.parse_sapling_extended_full_viewing_keys().unwrap();
-        assert_eq!(keys, HashMap::from([(ivk, extfvk)]));
+        let parsed = parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        assert_eq!(parsed.keys, HashMap::from([(ivk, extfvk)]));
+        assert!(parsed.skipped_key_metadata.contains_key(&ivk));
         assert!(parser.unparsed_keys.borrow().is_empty());
     }
 
@@ -1524,7 +1522,7 @@ mod tests {
 
         let dump = dump_with_records(records.clone());
         let parser = ZcashdParser::new(&dump, options());
-        expect_missing_metadata(parser.parse_skipped_sapling_key_metadata().unwrap_err());
+        expect_missing_metadata(parser.parse_sapling_extended_full_viewing_keys().unwrap_err());
         let parser = ZcashdParser::new(&dump, ParseOptions::new());
         expect_missing_metadata(parser.parse_encrypted_sapling_keys(&[0; 32]).unwrap_err());
 
@@ -1536,10 +1534,9 @@ mod tests {
         let dump = dump_with_records(records);
         let parser = ZcashdParser::new(&dump, options());
         parser.parse_sapling_keys(None).unwrap();
-        parser.parse_sapling_extended_full_viewing_keys().unwrap();
-        let metadata = parser.parse_skipped_sapling_key_metadata().unwrap();
-        assert_eq!(metadata.len(), 1);
-        assert!(metadata.contains_key(&ivk));
+        let parsed = parser.parse_sapling_extended_full_viewing_keys().unwrap();
+        assert_eq!(parsed.skipped_key_metadata.len(), 1);
+        assert!(parsed.skipped_key_metadata.contains_key(&ivk));
         assert_eq!(
             *parser.unparsed_keys.borrow(),
             HashSet::from([DBKey::new("sapzkeymeta", Data::from_slice(&[0; 32]))])
