@@ -891,10 +891,16 @@ impl<'a> ZcashdParser<'a> {
             return Ok(seed.map(WalletMnemonic::Seed));
         }
         let Some(master_key) = master_key else {
-            if seed.is_none() {
-                self.skip_or_reject_encrypted(&["cmnemonicphrase"])?;
+            if let Some(seed) = seed {
+                return Ok(Some(WalletMnemonic::Seed(seed)));
             }
-            return Ok(seed.map(WalletMnemonic::Seed));
+            if !self.skip_encrypted() {
+                return Err(Error::EncryptedWalletRequiresPassphrase);
+            }
+            let (key, _) = self.dump.record_for_keyname("cmnemonicphrase")?;
+            let fingerprint = parse!(buf = &key.data, SeedFingerprint, "seed fingerprint")?;
+            self.mark_key_parsed(&key);
+            return Ok(Some(WalletMnemonic::Skipped(fingerprint)));
         };
 
         let (key, value) = self.dump.record_for_keyname("cmnemonicphrase")?;
@@ -1776,6 +1782,99 @@ mod tests {
                     }) if record == keyname
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn legacy_seed_fallback_checks_both_mnemonic_record_fingerprints() {
+        use zewif::{AccountViewingKey, BlockHeight, Secrets, SeedMaterial};
+
+        let legacy_seed = [0xA5; 32];
+        let fingerprint = |seed: &[u8]| {
+            zip32::fingerprint::SeedFingerprint::from_seed(seed)
+                .unwrap()
+                .to_bytes()
+        };
+        let english = bip0039::Mnemonic::<bip0039::English>::from_entropy(legacy_seed).unwrap();
+        let spanish = bip0039::Mnemonic::<bip0039::Spanish>::from_entropy(legacy_seed).unwrap();
+        let matching = fingerprint(&english.to_seed(""));
+        let other = fingerprint(&spanish.to_seed(""));
+
+        let version = 4_070_050u32.to_le_bytes();
+        let mut bestblock = version.to_vec();
+        bestblock.push(0); // Empty block locator.
+        let pubkey = secp256k1::PublicKey::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes([0x07; 32]).unwrap(),
+        )
+        .serialize();
+        let mut defaultkey = vec![PubKey::COMPRESSED_PUBLIC_KEY_SIZE as u8];
+        defaultkey.extend_from_slice(&pubkey);
+        let mut hdseed = vec![32];
+        hdseed.extend_from_slice(&legacy_seed);
+        let wallet_records = vec![
+            (make_bdb_key("version", &[]), Data::from_slice(&version)),
+            (make_bdb_key("minversion", &[]), Data::from_slice(&version)),
+            (make_bdb_key("bestblock", &[]), Data::from_slice(&bestblock)),
+            (make_bdb_key("defaultkey", &[]), Data::from_slice(&defaultkey)),
+            (
+                make_bdb_key("hdseed", &fingerprint(&legacy_seed)),
+                Data::from_slice(&hdseed),
+            ),
+        ];
+
+        for (encrypted, chain, expect_mnemonic) in [
+            (None, None, true),
+            (Some(matching), None, true),
+            (Some(other), None, false),
+            (Some(other), Some(matching), false),
+            (Some(matching), Some(other), false),
+            (Some(matching), Some(matching), true),
+        ] {
+            let mut records = wallet_records.clone();
+            if let Some(encrypted) = encrypted {
+                records.push((
+                    make_bdb_key("cmnemonicphrase", &encrypted),
+                    Data::from_slice(&[0]), // Unused ciphertext.
+                ));
+            }
+            if let Some(chain) = chain {
+                let mut value = 1i32.to_le_bytes().to_vec();
+                value.extend_from_slice(&chain);
+                value.extend_from_slice(&[0; 25]); // Time, counters and backup flag.
+                records.push((
+                    make_bdb_key("mnemonichdchain", &[]),
+                    Data::from_slice(&value),
+                ));
+            }
+            let dump = dump_with_records(records);
+            let (wallet, unparsed) = ZcashdParser::parse_dump_with_options(
+                &dump,
+                ParseOptions::new()
+                    .fallback_network(Network::Testnet)
+                    .encrypted_key_policy(EncryptedKeyPolicy::Skip),
+            )
+            .expect("the synthetic wallet parses without a passphrase");
+            assert!(unparsed.is_empty());
+            assert!(wallet.mnemonic_seed().unwrap().is_none());
+
+            let document = crate::migrate_to_zewif(&wallet, BlockHeight::from_u32(1), None).unwrap();
+            let legacy = &document.wallets()[0].accounts()[0];
+            assert_eq!(
+                matches!(legacy.viewing_key(), AccountViewingKey::Ufvk(_)),
+                expect_mnemonic
+            );
+            let Some(Secrets::Plain(store)) = document.secrets() else {
+                panic!("the raw legacy seed is exported");
+            };
+            assert!(store.seeds().iter().any(|entry| {
+                matches!(entry.material(), SeedMaterial::LegacySeed(seed) if seed.as_slice() == legacy_seed)
+            }));
+            assert_eq!(
+                store.seeds().iter().any(|entry| {
+                    matches!(entry.material(), SeedMaterial::Bip39Mnemonic(_))
+                }),
+                expect_mnemonic
+            );
         }
     }
 

@@ -39,7 +39,9 @@ pub mod sprout;
 pub mod transparent;
 
 use std::collections::HashMap;
-use zewif::{Bip39Mnemonic, Network, Script, TxId, sapling::SaplingIncomingViewingKey};
+use zewif::{
+    Bip39Mnemonic, Network, Script, SeedFingerprint, TxId, sapling::SaplingIncomingViewingKey,
+};
 
 use orchard::OrchardNoteCommitmentTree;
 use sapling::{SaplingKeys, SaplingZPaymentAddress};
@@ -201,10 +203,19 @@ impl ZcashdWallet {
     /// The wallet's BIP-39 mnemonic, present only for wallets created or
     /// upgraded by zcashd v4.7.0 or later.
     pub fn bip39_mnemonic(&self) -> Option<&Bip39Mnemonic> {
-        self.mnemonic.as_ref().map(|mnemonic| match mnemonic {
-            WalletMnemonic::Phrase(phrase) => phrase,
-            WalletMnemonic::Seed(seed) => seed.mnemonic(),
-        })
+        match self.mnemonic.as_ref()? {
+            WalletMnemonic::Phrase(phrase) => Some(phrase),
+            WalletMnemonic::Seed(seed) => Some(seed.mnemonic()),
+            WalletMnemonic::Skipped(_) => None,
+        }
+    }
+
+    /// The fingerprint in the record key of a skipped encrypted mnemonic.
+    pub(crate) fn skipped_mnemonic_fingerprint(&self) -> Option<&SeedFingerprint> {
+        match self.mnemonic.as_ref()? {
+            WalletMnemonic::Skipped(fingerprint) => Some(fingerprint),
+            _ => None,
+        }
     }
 
     /// The wallet's BIP-39 mnemonic, together with the seed and seed

@@ -7,7 +7,8 @@ use zewif::{
 
 use crate::migrate::MigrateError;
 use crate::{
-    ZcashdWallet, migrate::addresses::sprout_address_string, zcashd_wallet::MnemonicSeed,
+    ZcashdWallet, migrate::addresses::sprout_address_string,
+    zcashd_wallet::{MnemonicSeed, encode_seed_fingerprint},
 };
 
 /// The BIP-39 mnemonic and ZIP-32 seed fingerprint that zcashd derives from a
@@ -52,19 +53,19 @@ pub(crate) fn account_mnemonic_seed(
         return Ok(None);
     };
     let derived = derive_legacy_mnemonic_seed(legacy_seed)?;
-    let hd_chain_fingerprint = wallet.mnemonic_hd_chain().map(|chain| chain.seed_fp());
-    Ok(names_the_wallet_seed(&derived, hd_chain_fingerprint).then_some(derived))
-}
-
-/// Whether `derived`, the mnemonic seed derived from a wallet's legacy HD
-/// seed, is the seed its `mnemonichdchain` record names, if it has one.
-///
-/// zcashd's upgrade derives the mnemonic in the language it was configured
-/// with, and [`derive_legacy_mnemonic_seed`] in English, so the two differ
-/// for a wallet upgraded in another language.
-fn names_the_wallet_seed(derived: &MnemonicSeed, hd_chain_fingerprint: Option<&[u8; 32]>) -> bool {
-    hd_chain_fingerprint
-        .is_none_or(|recorded| &crate::zcashd_wallet::encode_seed_fingerprint(recorded) == derived.fingerprint())
+    // zcashd's upgrade uses the configured language. The English derivation
+    // is only usable if every available record identifies the same seed.
+    let hd_chain_fingerprint = wallet
+        .mnemonic_hd_chain()
+        .map(|chain| encode_seed_fingerprint(chain.seed_fp()));
+    let matches = [
+        hd_chain_fingerprint.as_ref(),
+        wallet.skipped_mnemonic_fingerprint(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|fingerprint| fingerprint == derived.fingerprint());
+    Ok(matches.then_some(derived))
 }
 
 /// The ZIP-32 seed fingerprint of the wallet's pre-mnemonic legacy HD seed, if
@@ -76,9 +77,7 @@ pub(crate) fn legacy_seed_fingerprint(wallet: &ZcashdWallet) -> Result<Option<Se
     };
     let fp = zip32::fingerprint::SeedFingerprint::from_seed(seed.as_slice())
         .ok_or(MigrateError::InvalidLegacySeedLength)?;
-    Ok(Some(crate::zcashd_wallet::encode_seed_fingerprint(
-        &fp.to_bytes(),
-    )))
+    Ok(Some(encode_seed_fingerprint(&fp.to_bytes())))
 }
 
 /// Build the document's secret store from all spending material the wallet
@@ -254,8 +253,6 @@ fn transparent_key_entry(
 
 #[cfg(test)]
 mod tests {
-    use secrecy::ExposeSecret;
-
     use super::*;
 
     #[test]
@@ -280,27 +277,6 @@ mod tests {
         assert_eq!(
             fp,
             derive_legacy_mnemonic_seed(&seed).unwrap().fingerprint()
-        );
-    }
-
-    /// The mnemonic derived from a legacy seed stands in for the wallet's
-    /// own only when no `mnemonichdchain` record names another seed.
-    #[test]
-    fn derived_mnemonic_is_checked_against_the_hd_chain() {
-        let seed = LegacySeed::from_vec(vec![0u8; 32]).expect("32 bytes");
-        let derived = derive_legacy_mnemonic_seed(&seed).expect("valid seed");
-        let matching = zip32::fingerprint::SeedFingerprint::from_seed(derived.seed().expose_secret())
-            .expect("a 64-byte seed has a fingerprint")
-            .to_bytes();
-        let other = [0xEEu8; 32];
-
-        assert_eq!(
-            [
-                names_the_wallet_seed(&derived, None),
-                names_the_wallet_seed(&derived, Some(&matching)),
-                names_the_wallet_seed(&derived, Some(&other)),
-            ],
-            [true, true, false]
         );
     }
 }

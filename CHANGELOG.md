@@ -64,13 +64,11 @@ and this library adheres to Rust's notion of
   (the identifier zcashd reserves for legacy transparent addresses derived
   from system randomness), where the mnemonic — or, for a pre-mnemonic
   wallet, the mnemonic zcashd's upgrade would derive from its legacy HD
-  seed — is recoverable. The derived mnemonic is not used when the wallet's
-  `mnemonichdchain` record names another seed, which happens when an
-  encrypted mnemonic is skipped in a wallet that zcashd upgraded in a
-  language other than English. The account therefore imports from that location
-  like any other seed-derived account, including into viewing-only wallets.
-  A wallet with no seed material at all still exports it as a bare
-  transparent address set.
+  seed — is recoverable. The derived mnemonic must match the fingerprints in
+  the wallet's `mnemonichdchain` record and in the record key of a skipped
+  `cmnemonicphrase`, whenever those records are present. If the mnemonic
+  cannot be recovered, the account is exported as a bare transparent address
+  set, and any raw legacy seed is still exported.
 - A regtest wallet's unified full viewing keys and unified addresses are now
   encoded with regtest HRPs whether or not the caller supplies
   `RegtestActivations`, because the exported document declares the regtest

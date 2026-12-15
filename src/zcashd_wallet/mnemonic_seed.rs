@@ -111,6 +111,8 @@ pub(crate) enum WalletMnemonic {
     Phrase(Bip39Mnemonic),
     /// A parsed phrase whose seed has been checked against the record key.
     Seed(MnemonicSeed),
+    /// An encrypted phrase that was skipped, with the fingerprint from its record key.
+    Skipped(SeedFingerprint),
 }
 
 /// Gets the seed of a wallet's recorded mnemonic and checks it against
@@ -120,7 +122,7 @@ pub(crate) fn recorded_mnemonic_seed(
     hd_chain_fingerprint: Option<&[u8; 32]>,
 ) -> Result<Option<MnemonicSeed>, MnemonicSeedError> {
     let seed = match mnemonic {
-        None => return Ok(None),
+        None | Some(WalletMnemonic::Skipped(_)) => return Ok(None),
         Some(WalletMnemonic::Phrase(phrase)) => MnemonicSeed::from_mnemonic(phrase.clone())?,
         Some(WalletMnemonic::Seed(seed)) => MnemonicSeed {
             mnemonic: seed.mnemonic.clone(),
