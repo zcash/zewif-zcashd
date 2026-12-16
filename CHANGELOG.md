@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] - 2026-12-16
+
 ### Added
 - `ZcashdWallet::mnemonic_seed`, which returns the wallet's recorded mnemonic
   together with the seed and ZIP 32 seed fingerprint derived from its phrase,
