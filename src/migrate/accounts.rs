@@ -237,9 +237,9 @@ pub(crate) fn build_accounts(
     // that key's internal (change) key in the Sapling keystore alongside
     // standalone keys, and its metadata does not reliably record the
     // derivation, so such keys are identified by their material rather than
-    // by metadata. In this pass, coverage comes from existing UFVK accounts,
-    // the synthesized legacy account's UFVK, and retained Sapling spending
-    // accounts.
+    // by metadata. Coverage comes from existing UFVK accounts, the
+    // synthesized legacy account's UFVK, and the retained Sapling spending
+    // and view-only accounts.
     let (_, extfvk_hrp) = sapling_hrps(wallet.network());
     let network_type = params.network_type();
     // Match the secret store: use the BIP-39 seed bytes for the mnemonic
@@ -267,7 +267,7 @@ pub(crate) fn build_accounts(
             &exported_seeds,
         )
     };
-    let legacy_sapling = wallet
+    let stored_spending = wallet
         .sapling_keys()
         .keypairs()
         .map(|key| {
@@ -279,9 +279,22 @@ pub(crate) fn build_accounts(
             (encoding, (efvk, key.metadata()), dfvk)
         })
         .collect();
-    for (i, (encoding, (efvk, metadata), dfvk)) in
-        uncovered_sapling_keys(legacy_sapling, covered_ivks(&sapling_routes)).enumerate()
-    {
+    let stored_viewing = wallet
+        .sapling_extended_full_viewing_keys()
+        .iter()
+        .map(|(ivk, efvk)| {
+            let dfvk = efvk.to_diversifiable_full_viewing_key();
+            let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, efvk);
+            (encoding, (ivk, efvk), dfvk)
+        })
+        .collect();
+    let (spending, viewing) = uncovered_stored_sapling_keys(
+        stored_spending,
+        stored_viewing,
+        covered_ivks(&sapling_routes),
+    );
+
+    for (i, (encoding, (efvk, metadata), dfvk)) in spending.into_iter().enumerate() {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
@@ -299,18 +312,7 @@ pub(crate) fn build_accounts(
     // One account per Sapling extended full viewing key, unless another
     // exported key already scans with it. This includes the plaintext
     // viewing keys of skipped encrypted spending keys.
-    let sapling_viewing_keys = wallet
-        .sapling_extended_full_viewing_keys()
-        .iter()
-        .map(|(ivk, efvk)| {
-            let dfvk = efvk.to_diversifiable_full_viewing_key();
-            let encoding = zcash_keys::encoding::encode_extended_full_viewing_key(extfvk_hrp, efvk);
-            (encoding, (ivk, efvk), dfvk)
-        })
-        .collect();
-    for (i, (encoding, (ivk, efvk), dfvk)) in
-        uncovered_sapling_keys(sapling_viewing_keys, covered_ivks(&sapling_routes)).enumerate()
-    {
+    for (i, (encoding, (ivk, efvk), dfvk)) in viewing.into_iter().enumerate() {
         let mut account = Account::new(AccountViewingKey::SaplingExtFvk(
             zewif::sapling::SaplingExtendedFullViewingKey::new(encoding),
         ));
@@ -461,6 +463,50 @@ fn uncovered_sapling_keys<T>(
     keys.into_iter()
         .zip(keep)
         .filter_map(|(key, keep)| keep.then_some(key))
+}
+
+/// A stored Sapling key, by whether the wallet holds its spending key.
+enum StoredSaplingKey<S, V> {
+    Spending(S),
+    Viewing(V),
+}
+
+/// Select the stored Sapling spending and viewing keys that need accounts of
+/// their own. They are selected together because a note has one owning
+/// account: a spending key that is the change key of a view-only key must not
+/// get an account that scans with the same incoming viewing key. A viewing
+/// key whose spending key is also stored is the same key, and is dropped.
+fn uncovered_stored_sapling_keys<S, V>(
+    spending: Vec<SaplingAccountKey<S>>,
+    viewing: Vec<SaplingAccountKey<V>>,
+    covered: HashSet<SaplingIncomingViewingKey>,
+) -> (Vec<SaplingAccountKey<S>>, Vec<SaplingAccountKey<V>>) {
+    let spending_ivks: HashSet<_> = spending
+        .iter()
+        .map(|(_, _, dfvk)| sapling_ivk(dfvk, zip32::Scope::External))
+        .collect();
+    let keys = spending
+        .into_iter()
+        .map(|(encoding, key, dfvk)| (encoding, StoredSaplingKey::Spending(key), dfvk))
+        .chain(
+            viewing
+                .into_iter()
+                .filter(|(_, _, dfvk)| {
+                    !spending_ivks.contains(&sapling_ivk(dfvk, zip32::Scope::External))
+                })
+                .map(|(encoding, key, dfvk)| (encoding, StoredSaplingKey::Viewing(key), dfvk)),
+        )
+        .collect();
+
+    let mut spending = Vec::new();
+    let mut viewing = Vec::new();
+    for (encoding, key, dfvk) in uncovered_sapling_keys(keys, covered) {
+        match key {
+            StoredSaplingKey::Spending(key) => spending.push((encoding, key, dfvk)),
+            StoredSaplingKey::Viewing(key) => viewing.push((encoding, key, dfvk)),
+        }
+    }
+    (spending, viewing)
 }
 
 /// The entries of `keys` that have no entry in `claims`, in ascending
@@ -816,6 +862,78 @@ mod tests {
                 .map(ExtendedSpendingKey::to_diversifiable_full_viewing_key),
             ),
             [true, true, true, false, true]
+        );
+    }
+
+    /// The encodings of the spending and viewing keys that get accounts when
+    /// no account scans with any of them yet.
+    fn stored_accounts(
+        spending: &[(&str, &ExtendedSpendingKey)],
+        viewing: &[(&str, &ExtendedSpendingKey)],
+    ) -> (Vec<String>, Vec<String>) {
+        let candidates = |keys: &[(&str, &ExtendedSpendingKey)]| {
+            keys.iter()
+                .map(|(name, key)| {
+                    (
+                        name.to_string(),
+                        (),
+                        key.to_diversifiable_full_viewing_key(),
+                    )
+                })
+                .collect()
+        };
+        let names = |keys: Vec<SaplingAccountKey<()>>| {
+            keys.into_iter().map(|(name, (), _)| name).collect()
+        };
+        let (spending, viewing) = uncovered_stored_sapling_keys(
+            candidates(spending),
+            candidates(viewing),
+            HashSet::new(),
+        );
+        (names(spending), names(viewing))
+    }
+
+    /// A spending key that is the change key of a view-only key gets no
+    /// account: the view-only account already scans with its incoming viewing
+    /// key, and a note has one owning account.
+    #[test]
+    fn a_view_only_key_covers_its_stored_change_spending_key() {
+        let parent = sapling_extsk([0xAB; 32]);
+        let change = parent.derive_internal().expect("derives");
+        let unrelated = sapling_extsk([0xEF; 32]);
+
+        assert_eq!(
+            stored_accounts(
+                &[("change", &change), ("unrelated", &unrelated)],
+                &[("parent", &parent)],
+            ),
+            (vec!["unrelated".to_string()], vec!["parent".to_string()])
+        );
+    }
+
+    /// A viewing key whose spending key is also stored gets no account, and
+    /// neither does the change key it would otherwise have covered.
+    #[test]
+    fn a_stored_spending_key_replaces_its_own_viewing_key() {
+        let key = sapling_extsk([0xAB; 32]);
+        let change = key.derive_internal().expect("derives");
+
+        assert_eq!(
+            stored_accounts(&[("key", &key), ("change", &change)], &[("key", &key)]),
+            (vec!["key".to_string()], vec![])
+        );
+    }
+
+    /// A view-only key that is the change key of a stored spending key gets
+    /// no account.
+    #[test]
+    fn a_spending_key_covers_its_view_only_change_key() {
+        let parent = sapling_extsk([0xAB; 32]);
+        let change = parent.derive_internal().expect("derives");
+
+        assert_eq!(
+            stored_accounts(&[("parent", &parent)], &[("change", &change)]),
+            (vec!["parent".to_string()], vec![])
         );
     }
 

@@ -1627,8 +1627,9 @@ mod tests {
             ([true, true, true], [0, 0, 2], false),
             ([false, false, false], [0, 0, 2], false),
             ([true, true, false], [0, 0, 2], false),
-            // A view-only parent cannot claim its spendable child.
-            ([false, true, false], [0, 1, 1], false),
+            // A view-only parent covers its spendable change key, which then
+            // covers nothing.
+            ([false, true, false], [0, 0, 2], false),
             // The orphaned UFVK owns its receiver and change keys.
             ([true, true, true], [0, 0, 2], true),
         ] {

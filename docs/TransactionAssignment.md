@@ -46,10 +46,12 @@ importing wallet scans and spends per viewing key (`build_accounts`):
   source. Otherwise it is keyed as a transparent address set
   (`AccountViewingKey::TransparentAddressSet`) with key source `Imported`.
 
-A Sapling spending key gets no account of its own when an exported UFVK or
-another exported Sapling spending account already scans with it. A standalone
-view-only Sapling key can also be covered by another exported view-only
-account.
+A standalone Sapling key, spending or view-only, gets no account of its own
+when an exported account already scans with it: a UFVK account, or the
+internal (change) scope of another standalone Sapling account. This holds
+when a spending key is the change key of a view-only key, so that no two
+exported accounts scan with the same incoming viewing key. The spending key
+is still exported in the secret store.
 
 Account ordering and every within-account collection are emitted in a
 deterministic order (by index, then address- or key-sorted), so a given

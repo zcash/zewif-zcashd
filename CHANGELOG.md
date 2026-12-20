@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+- `migrate_to_zewif` no longer exports an account for a Sapling spending key
+  that is the internal (change) key of an exported view-only Sapling key. The
+  view-only account already scans with that incoming viewing key, and an
+  importer that records one owning account per note could attribute a payment
+  to that address to either account. The spending key is still exported in
+  the secret store. Previously both keys got an account.
+
 ## [0.1.0-rc.9] - 2026-12-16
 
 ### Added
