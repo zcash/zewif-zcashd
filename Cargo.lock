@@ -115,6 +115,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bip0039"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae9eabf1f08cec88fbbf154063760c754f208386816286bd92ffd8028b7bfd34"
+dependencies = [
+ "hmac",
+ "pbkdf2",
+ "phf",
+ "rand 0.10.3",
+ "sha2 0.11.0",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "bip32"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -193,6 +208,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -474,6 +490,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1780,7 +1797,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "265a2bdb75c21bd20eb2c9126d1cb4424100d6f706d8fefdb047883e13d0cabd"
 dependencies = [
  "bech32 0.11.1",
- "bip0039",
+ "bip0039 0.14.2",
  "bip32",
  "blake2b_simd",
  "bls12_381",
@@ -1963,7 +1980,7 @@ version = "0.1.0-rc.9"
 dependencies = [
  "aes",
  "bech32 0.12.0",
- "bip0039",
+ "bip0039 0.15.0",
  "bitflags",
  "blake2b_simd",
  "bridgetree",
