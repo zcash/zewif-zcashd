@@ -2,7 +2,7 @@
 name = "zewif-zcashd"
 version = "0.1.0-rc.9"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Exporter that transcodes between the historic zcashd wallet.dat format and the Zcash Wallet Interchange Format"
 repository = "https://github.com/zcash/zewif-zcashd"
@@ -29,11 +29,11 @@ blake2b_simd = "1"
 # 0.6.20` and should not be updated unless `zcashd` updates its dependency
 # versions. This crate exists expressly for deserialization of `zcashd`
 # `wallet.dat` encoded data, so these must be kept in sync.
-zcash_address = "0.15"
+zcash_address = "=0.16.0-pre.0"
 zcash_encoding = "0.6"
-zcash_keys = { version = "0.18", features = ["transparent-inputs", "sapling", "orchard", "zcashd-compat"] }
-zcash_primitives = "0.32"
-zcash_protocol = { version = "0.12", features = ["local-consensus"] }
+zcash_keys = { version = "=0.19.0-pre.0", features = ["transparent-inputs", "sapling", "orchard", "zcashd-compat"] }
+zcash_primitives = "=0.33.0-pre.0"
+zcash_protocol = { version = "=0.13.0-pre.0", features = ["local-consensus"] }
 zcash_transparent = { version = "0.13", features = ["transparent-inputs"] }
 secp256k1 = "0.33"
 secrecy = "0.8"
