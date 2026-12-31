@@ -1,6 +1,6 @@
 [package]
 name = "zewif-zcashd"
-version = "0.1.0-rc.9"
+version = "0.1.0-rc.10"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -8,7 +8,7 @@ description = "Exporter that transcodes between the historic zcashd wallet.dat f
 repository = "https://github.com/zcash/zewif-zcashd"
 
 [dependencies]
-zewif = "=1.0.0-rc.3"
+zewif = "=1.0.0-rc.4"
 bitflags = "2"
 thiserror = "2"
 chrono = "0.4.39"
