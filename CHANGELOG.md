@@ -8,9 +8,10 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
-- Migrated to the librustzcash pre-releases `zcash_address` 0.16.0-pre.0,
-  `zcash_keys` 0.19.0-pre.0, `zcash_primitives` 0.33.0-pre.0 and
-  `zcash_protocol` 0.13.0-pre.0. These requirements are exact.
+- Migrated to `zewif` 1.0.0-rc.4 and to the librustzcash pre-releases
+  `zcash_address` 0.16.0-pre.0, `zcash_keys` 0.19.0-pre.0, `zcash_primitives`
+  0.33.0-pre.0 and `zcash_protocol` 0.13.0-pre.0. These requirements are
+  exact.
 - MSRV is now 1.92.
 
 ## [0.1.0-rc.9] - 2026-12-16
