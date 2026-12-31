@@ -215,7 +215,7 @@ mod tests {
 
     use zcash_address::unified::{self, Encoding, Ufvk};
     use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
-    use zcash_protocol::consensus::BranchId;
+    use zcash_protocol::{consensus::BranchId, zip315::Epoch};
 
     use super::*;
 
@@ -286,7 +286,7 @@ mod tests {
             "expected a regtest UFVK encoding, got {ufvk_str}"
         );
         let (ua, _) = ufvk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("the UFVK has a default address");
         let ua_str = ua.encode(&params);
         let (ua_network, _, _) =
