@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.1.0-rc.10] - 2026-12-31
+
 ### Changed
 - Migrated to `zewif` 1.0.0-rc.4 and to the librustzcash pre-releases
   `zcash_address` 0.16.0-pre.0, `zcash_keys` 0.19.0-pre.0, `zcash_primitives`
