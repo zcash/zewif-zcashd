@@ -5,6 +5,11 @@
 //! With no arguments, reads `$HOME/.zcash/wallet.dat` and writes `wallet.zewif`
 //! in the current directory.
 //!
+//! The exported seeds and spending keys are encrypted with the passphrase in
+//! the `ZEWIF_PASSPHRASE` environment variable. To write them unencrypted, set
+//! `ZEWIF_PLAINTEXT_SECRETS` instead. The rest of the document, including
+//! viewing keys, addresses and transaction history, is never encrypted.
+//!
 //! For an encrypted wallet, supply the passphrase in the
 //! `ZCASHD_WALLET_PASSPHRASE` environment variable. To migrate only the
 //! plaintext records of an encrypted wallet whose passphrase is lost, set
@@ -12,7 +17,8 @@
 
 use std::path::PathBuf;
 
-use zewif::BlockHeight;
+use age::secrecy::SecretString;
+use zewif::{BlockHeight, Secrets, Zewif};
 use zewif_zcashd::{
     BDBDump, EncryptedKeyPolicy, SecretVec, ZcashdDump, ZcashdParser, migrate_to_zewif,
 };
@@ -22,6 +28,55 @@ fn default_wallet_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".zcash").join("wallet.dat")
+}
+
+/// How to write the seeds and spending keys of an exported document.
+enum SecretsOutput {
+    /// Encrypt them with this passphrase.
+    Encrypted(SecretString),
+    /// Write them unencrypted.
+    Plaintext,
+}
+
+/// Reads the choice of [`SecretsOutput`] from the environment.
+///
+/// Returns an error if the environment makes no choice, or if the passphrase
+/// is empty or is not valid Unicode.
+fn secrets_output_from_env() -> Result<SecretsOutput, Box<dyn std::error::Error>> {
+    match std::env::var("ZEWIF_PASSPHRASE") {
+        Ok(passphrase) if passphrase.is_empty() => Err("ZEWIF_PASSPHRASE is empty".into()),
+        Ok(passphrase) => Ok(SecretsOutput::Encrypted(SecretString::from(passphrase))),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("ZEWIF_PASSPHRASE is not valid Unicode".into())
+        }
+        Err(std::env::VarError::NotPresent)
+            if std::env::var_os("ZEWIF_PLAINTEXT_SECRETS").is_some() =>
+        {
+            Ok(SecretsOutput::Plaintext)
+        }
+        Err(std::env::VarError::NotPresent) => Err(
+            "the wallet holds secret keys: set ZEWIF_PASSPHRASE to encrypt them, \
+             or ZEWIF_PLAINTEXT_SECRETS to write them unencrypted"
+                .into(),
+        ),
+    }
+}
+
+/// Encrypts the plaintext secrets of `document` with `passphrase`.
+///
+/// A document without plaintext secrets is left unchanged.
+fn encrypt_secrets(document: &mut Zewif, passphrase: SecretString) -> Result<(), zewif::Error> {
+    let encrypted = match document.secrets() {
+        Some(Secrets::Plain(store)) => {
+            let recipient = age::scrypt::Recipient::new(passphrase);
+            Some(store.encrypt(std::iter::once(&recipient as &dyn age::Recipient))?)
+        }
+        _ => None,
+    };
+    if let Some(store) = encrypted {
+        document.set_secrets(Secrets::Encrypted(store));
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,18 +131,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== ZeWIF migration ===");
     // A regtest wallet would pass `Some(RegtestActivations::Schedule(..))` here to
     // record its activation schedule; mainnet/testnet exports pass `None`.
-    let zewif = migrate_to_zewif(&wallet, export_height, None)?;
+    let mut zewif = migrate_to_zewif(&wallet, export_height, None)?;
     for w in zewif.wallets() {
         println!("accounts:      {}", w.accounts().len());
         println!("address book:  {}", w.address_book().len());
     }
     println!("transactions:  {}", zewif.transactions().len());
+    if zewif.secrets().is_some() {
+        match secrets_output_from_env()? {
+            SecretsOutput::Encrypted(passphrase) => encrypt_secrets(&mut zewif, passphrase)?,
+            SecretsOutput::Plaintext => {}
+        }
+    }
     println!(
         "secret store:  {}",
-        if zewif.secrets().is_some() {
-            "present"
-        } else {
-            "absent (viewing-only)"
+        match zewif.secrets() {
+            Some(Secrets::Encrypted(_)) => "encrypted",
+            Some(Secrets::Plain(_)) => "PLAINTEXT: anyone who can read the file can spend",
+            None => "absent (viewing-only)",
         }
     );
 
