@@ -48,5 +48,9 @@ bs58 = { version = "0.5.1", features = ["check"] }
 bech32 = "0.12"
 
 [dev-dependencies]
+# The `read_wallet` example encrypts the exported secrets. The `age` version
+# must be the one that `zewif` uses.
+age = { version = "0.13", default-features = false }
+zewif = { version = "=1.0.0-rc.4", features = ["encryption"] }
 getrandom = "0.4"
 hex = "0.4.3"

@@ -119,6 +119,17 @@ fn export_network(network: &Network, regtest_activations: Option<&RegtestActivat
 /// regtest wallet without a schedule (an importer then trusts its own regtest
 /// parameters), or when exporting a mainnet or testnet wallet. A regtest
 /// wallet's unified material has regtest HRPs in either case.
+///
+/// # Secrets
+///
+/// The returned document holds the wallet's seeds and spending keys as
+/// [`Secrets::Plain`], so [`Zewif::to_bytes`] writes them unencrypted. To
+/// protect them, encrypt the secret store with `SecretStore::encrypt`, which
+/// the `encryption` feature of `zewif` provides, and pass the result to
+/// [`Zewif::set_secrets`] as [`Secrets::Encrypted`] before serializing the
+/// document. The rest of the document, including viewing keys, addresses and
+/// transaction history, stays readable. A wallet without secret key material
+/// produces a document without secrets.
 pub fn migrate_to_zewif(
     wallet: &ZcashdWallet,
     export_height: BlockHeight,

@@ -54,11 +54,49 @@ the serialized ZeWIF document to disk. It is also handy as a smoke test that
 real wallet files still parse after a patch:
 
 ```sh
+read -rs ZEWIF_PASSPHRASE && export ZEWIF_PASSPHRASE
 cargo run --example read_wallet -- /path/to/wallet.dat [out.zewif]
 ```
 
 With no arguments it reads `$HOME/.zcash/wallet.dat` and writes `wallet.zewif`
-in the current directory.
+in the current directory. The `read` command prompts for the passphrase without
+recording it in the shell history. The example encrypts the exported seeds and
+spending keys with that passphrase. To write them unencrypted, set
+`ZEWIF_PLAINTEXT_SECRETS` instead.
+
+### Protecting the exported secrets
+
+`migrate_to_zewif` returns a document that holds the wallet's seeds and
+spending keys in plaintext, and `Zewif::to_bytes` writes them as they are.
+Encrypting them is the caller's responsibility. The caller depends on `zewif`
+with its `encryption` feature, and on the version of `age` that `zewif` uses:
+
+```toml
+zewif = { version = "=1.0.0-rc.4", features = ["encryption"] }
+age = { version = "0.13", default-features = false }
+```
+
+The caller then replaces the plaintext secrets before writing the document:
+
+```rust,ignore
+let encrypted = match document.secrets() {
+    Some(Secrets::Plain(store)) => {
+        let recipient = age::scrypt::Recipient::new(passphrase);
+        Some(store.encrypt(std::iter::once(&recipient as &dyn age::Recipient))?)
+    }
+    _ => None,
+};
+if let Some(store) = encrypted {
+    document.set_secrets(Secrets::Encrypted(store));
+}
+```
+
+`Secrets::decrypt` recovers the secrets, given an `age::scrypt::Identity` for
+the same passphrase.
+
+This encrypts only the seeds and spending keys. Viewing keys, addresses, the
+address book and transaction history stay readable. To hide those too, encrypt
+the whole output file.
 
 ### Encrypted wallets
 
@@ -77,10 +115,12 @@ encrypted records. `ZcashdParser::parse_dump_with_policy` takes an
 
 The `read_wallet` example selects the mode from the environment — set
 `ZCASHD_WALLET_PASSPHRASE` to decrypt, or `ZCASHD_WALLET_SKIP_ENCRYPTED` to
-skip:
+skip. `ZCASHD_WALLET_PASSPHRASE` decrypts the `wallet.dat` file, and
+`ZEWIF_PASSPHRASE` encrypts the export:
 
 ```sh
-ZCASHD_WALLET_PASSPHRASE='…' cargo run --example read_wallet -- /path/to/wallet.dat
+read -rs ZCASHD_WALLET_PASSPHRASE && export ZCASHD_WALLET_PASSPHRASE
+cargo run --example read_wallet -- /path/to/wallet.dat
 ```
 
 Encrypted Sprout spending keys are not decrypted; in `Decrypt` mode a wallet
